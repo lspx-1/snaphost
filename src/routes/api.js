@@ -8,6 +8,7 @@ import { deployerService } from '../services/deployer.js';
 import { dockerService } from '../services/docker.js';
 import { requireAuth } from '../middleware/auth.js';
 import { sanitizeSubdomain } from '../utils/slug.js';
+import { parseEnvVars } from '../utils/env.js';
 import { getVersion } from '../services/updater.js';
 import AdmZip from 'adm-zip';
 import { DatabaseSync } from 'node:sqlite';
@@ -30,6 +31,22 @@ function formatAppUrl(subdomain) {
     return `http://${subdomain}.localhost:${config.port}`;
   }
   return `https://${subdomain}.${config.rootDomain}`;
+}
+
+// Helper: App record as sent to clients. The access password never leaves the server.
+function publicApp(app, extra = {}) {
+  const { password, ...rest } = app;
+  let meta = rest.meta;
+  if (typeof meta === 'string') {
+    try { meta = JSON.parse(meta || '{}'); } catch (_) { meta = {}; }
+  }
+  return {
+    ...rest,
+    has_password: !!password,
+    url: formatAppUrl(app.subdomain),
+    meta,
+    ...extra
+  };
 }
 
 // -------------------------------------------------------------
@@ -59,7 +76,7 @@ apiRouter.post('/deploy', requireAuth, upload.single('file'), async (req, res) =
       customSubdomain: req.body.slug || req.body.name || req.body.subdomain,
       ttl: req.body.ttl,
       requestedType: req.body.type,
-      title: req.body.title || req.body.name || originalFilename,
+      title: req.body.title || req.body.name || originalFilename.replace(/\.(tar\.gz|tgz|zip|html?)$/i, '') || undefined,
       internalPort: req.body.port ? parseInt(req.body.port, 10) : undefined,
       password: req.body.password,
       spa: req.body.spa
@@ -100,12 +117,7 @@ apiRouter.get(['/apps', '/sites'], requireAuth, async (req, res) => {
       if (app.type === 'docker' && app.container_id && app.status === 'running') {
         liveStatus = await dockerService.getStatus(app.container_id);
       }
-      return {
-        ...app,
-        url: formatAppUrl(app.subdomain),
-        liveStatus,
-        meta: JSON.parse(app.meta || '{}')
-      };
+      return publicApp(app, { liveStatus });
     }));
 
     res.json({ ok: true, success: true, apps: formatted, sites: formatted });
@@ -128,12 +140,7 @@ apiRouter.get(['/apps/:identifier', '/sites/:identifier'], requireAuth, async (r
     liveStatus = await dockerService.getStatus(app.container_id);
   }
 
-  const appObj = {
-    ...app,
-    url: formatAppUrl(app.subdomain),
-    liveStatus,
-    meta: JSON.parse(app.meta || '{}')
-  };
+  const appObj = publicApp(app, { liveStatus });
 
   res.json({
     ok: true,
@@ -194,19 +201,27 @@ apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, (req, 
     updates.spa = req.body.spa === true || req.body.spa === 'true' || req.body.spa === 1;
   }
 
+  // Port INSIDE the container. The host port (internal_port) is assigned by Docker and never set by hand.
   if (req.body.port !== undefined && req.body.port !== '') {
-    updates.internal_port = parseInt(req.body.port, 10);
+    const port = parseInt(req.body.port, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return res.status(400).json({ ok: false, success: false, error: 'Ungültiger Port (1–65535).' });
+    }
+    updates.container_port = port;
   }
 
-  if (req.body.start !== undefined) updates.start_cmd = req.body.start;
-  if (req.body.build !== undefined) updates.build_cmd = req.body.build;
-  if (req.body.env !== undefined) updates.env_vars = req.body.env;
+  if (req.body.start !== undefined) updates.start_cmd = req.body.start || null;
+  if (req.body.build !== undefined) updates.build_cmd = req.body.build || null;
+  if (req.body.env !== undefined) {
+    const env = parseEnvVars(req.body.env);
+    if (req.body.env && typeof req.body.env === 'string' && req.body.env.trim() && !env) {
+      return res.status(400).json({ ok: false, success: false, error: 'Umgebungsvariablen bitte als KEY=VALUE pro Zeile oder als JSON-Objekt angeben.' });
+    }
+    updates.env_vars = env ? JSON.stringify(env) : null;
+  }
 
   const updated = appDb.updateApp(app.id, updates);
-  const updatedObj = {
-    ...updated,
-    url: formatAppUrl(updated.subdomain)
-  };
+  const updatedObj = publicApp(updated);
 
   res.json({
     ok: true,
@@ -678,8 +693,8 @@ apiRouter.delete('/keys/:id', requireAuth, (req, res) => {
 // 9. System Info & AI Prompt Helper
 // -------------------------------------------------------------
 apiRouter.get('/info', requireAuth, (req, res) => {
-  const keys = appDb.listApiKeys();
-  const sampleKey = keys.length > 0 ? keys[0].key : '$DEPLOY_TOKEN';
+  // Keys are stored hashed and can't be shown again: the prompt always uses the env variable
+  const sampleKey = '$DEPLOY_TOKEN';
   const deployUrl = config.rootDomain === 'localhost'
     ? `http://localhost:${config.port}/api/deploy`
     : `https://${config.adminSubdomain ? config.adminSubdomain + '.' : ''}${config.rootDomain}/api/deploy`;

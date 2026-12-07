@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import mime from 'mime-types';
 import { config } from '../config.js';
+import { escapeHtml } from '../utils/html.js';
 
 export const staticService = {
   /**
@@ -52,7 +53,7 @@ export const staticService = {
         <body>
           <div>
             <h1>📦 Keine Dateien gefunden</h1>
-            <p>Für die App <strong>${app.subdomain}</strong> wurden keine Web-Dateien gefunden.</p>
+            <p>Für die App <strong>${escapeHtml(app.subdomain)}</strong> wurden keine Web-Dateien gefunden.</p>
           </div>
         </body>
         </html>
@@ -60,7 +61,15 @@ export const staticService = {
     }
 
     // Parse requested path and sanitize
-    let reqPath = decodeURIComponent(req.path);
+    let reqPath;
+    try {
+      reqPath = decodeURIComponent(req.path);
+    } catch (_) {
+      return res.status(400).send('Bad Request');
+    }
+    if (reqPath.includes('\0')) {
+      return res.status(400).send('Bad Request');
+    }
     if (reqPath.endsWith('/')) {
       reqPath += 'index.html';
     }
@@ -76,7 +85,7 @@ export const staticService = {
     let filePath = path.normalize(path.join(root, reqPath));
 
     // Security check: Prevent directory traversal
-    if (!filePath.startsWith(root)) {
+    if (filePath !== root && !filePath.startsWith(root + path.sep)) {
       return res.status(403).send('Forbidden: Path Traversal');
     }
 
@@ -98,9 +107,11 @@ export const staticService = {
       }
     }
 
-    // SPA Fallback: If not found, serve index.html from root if it exists
+    // SPA fallback only for page routes (/about, /game/42). Missing assets with a file
+    // extension (/app.js, /logo.png) get a real 404 so broken paths are visible.
+    const looksLikeAsset = path.extname(reqPath) !== '';
     const rootIndex = path.join(root, 'index.html');
-    if (fs.existsSync(rootIndex)) {
+    if (!looksLikeAsset && fs.existsSync(rootIndex)) {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return fs.createReadStream(rootIndex).pipe(res);
     }
@@ -115,7 +126,7 @@ export const staticService = {
       <body>
         <div>
           <h1>404 - Nicht gefunden</h1>
-          <p>Die angeforderte Datei existiert auf <strong>${app.subdomain}</strong> nicht.</p>
+          <p>Die angeforderte Datei existiert auf <strong>${escapeHtml(app.subdomain)}</strong> nicht.</p>
         </div>
       </body>
       </html>

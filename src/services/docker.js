@@ -4,6 +4,57 @@ import Docker from 'dockerode';
 import tar from 'tar-fs';
 import { config } from '../config.js';
 
+// Name of the auto-generated Dockerfile inside the build context (never left behind in content/)
+const GENERATED_DOCKERFILE = '.snaphost.Dockerfile';
+
+// Older SnapHost versions wrote their generated Dockerfile as content/Dockerfile.
+// Those must be regenerated, otherwise changed settings never take effect.
+function isLegacyGeneratedDockerfile(text) {
+  return /^FROM node:22-alpine\r?\nWORKDIR \/app\r?\nCOPY \. \.\r?\nRUN mkdir -p \/app\/data/.test(text);
+}
+
+// Single-line shell fragment for RUN (newlines would start new Dockerfile instructions)
+function oneLine(cmd) {
+  return String(cmd).replace(/\r?\n/g, ' ').trim();
+}
+
+export function generateDockerfile(appDir, port, options = {}) {
+  const buildLine = options.build ? `RUN ${oneLine(options.build)}\n` : '';
+  // JSON exec form: quotes and special characters in the start command are escaped correctly
+  const shellCmd = (cmd) => `CMD ${JSON.stringify(['sh', '-c', oneLine(cmd)])}`;
+
+  if (fs.existsSync(path.join(appDir, 'package.json'))) {
+    const startLine = options.start ? shellCmd(options.start) : 'CMD ["npm", "start"]';
+    return `# Erzeugt von SnapHost
+FROM node:22-alpine
+WORKDIR /app
+COPY . .
+RUN mkdir -p /app/data && if [ -f package-lock.json ]; then npm ci; else npm install; fi
+${buildLine}ENV PORT=${port}
+ENV NODE_ENV=production
+EXPOSE ${port}
+${startLine}
+`;
+  }
+
+  if (fs.existsSync(path.join(appDir, 'server.js')) || fs.existsSync(path.join(appDir, 'app.js'))) {
+    const startFile = fs.existsSync(path.join(appDir, 'server.js')) ? 'server.js' : 'app.js';
+    const startLine = options.start ? shellCmd(options.start) : `CMD ["node", "${startFile}"]`;
+    return `# Erzeugt von SnapHost
+FROM node:22-alpine
+WORKDIR /app
+COPY . .
+RUN mkdir -p /app/data
+${buildLine}ENV PORT=${port}
+ENV NODE_ENV=production
+EXPOSE ${port}
+${startLine}
+`;
+  }
+
+  throw new Error('Kein Dockerfile oder package.json/server.js für interaktive App gefunden.');
+}
+
 class DockerService {
   constructor() {
     this.isAvailable = false;
@@ -45,51 +96,34 @@ class DockerService {
   }
 
   /**
-   * Build image from app directory and run container
+   * Build image from app directory and run container.
+   * `port` is the port INSIDE the container (container_port); the returned
+   * `internalPort` is the dynamic host port on 127.0.0.1 used by the proxy.
    */
   async buildAndRun(appId, appDir, port = 3000, options = {}) {
     if (!this.isAvailable) {
       throw new Error('Docker ist auf diesem Host nicht verfügbar oder nicht gestartet.');
     }
 
+    port = parseInt(port, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) port = 3000;
+
     const containerName = `snaphost-app-${appId}`;
     const imageName = `snaphost-img-${appId}:latest`;
 
-    // 1. Check if Dockerfile exists. If not, auto-generate standard Node.js Dockerfile
-    const dockerfilePath = path.join(appDir, 'Dockerfile');
-    if (!fs.existsSync(dockerfilePath)) {
-      const buildCmd = options.build ? `RUN ${options.build}\n` : '';
-      const startCmd = options.start ? `CMD ["sh", "-c", "${options.start}"]` : 'CMD ["npm", "start"]';
+    // 1. Use the app's own Dockerfile, or generate one. Generated Dockerfiles live in
+    //    GENERATED_DOCKERFILE and are rebuilt every time, so changed start/build
+    //    commands or ports take effect on rebuild.
+    const userDockerfile = path.join(appDir, 'Dockerfile');
+    if (fs.existsSync(userDockerfile) && isLegacyGeneratedDockerfile(fs.readFileSync(userDockerfile, 'utf-8'))) {
+      fs.rmSync(userDockerfile, { force: true });
+    }
 
-      if (fs.existsSync(path.join(appDir, 'package.json'))) {
-        const generatedDockerfile = `FROM node:22-alpine
-WORKDIR /app
-COPY . .
-RUN mkdir -p /app/data && if [ -f package-lock.json ]; then npm ci; else npm install; fi
-${buildCmd}ENV PORT=${port}
-ENV NODE_ENV=production
-EXPOSE ${port}
-${startCmd}
-`;
-        fs.writeFileSync(dockerfilePath, generatedDockerfile, 'utf-8');
-        console.log(`[Docker] Automatisches Node.js Dockerfile für App ${appId} erstellt.`);
-      } else if (fs.existsSync(path.join(appDir, 'server.js')) || fs.existsSync(path.join(appDir, 'app.js'))) {
-        const startFile = fs.existsSync(path.join(appDir, 'server.js')) ? 'server.js' : 'app.js';
-        const singleStartCmd = options.start ? `CMD ["sh", "-c", "${options.start}"]` : `CMD ["node", "${startFile}"]`;
-        const generatedDockerfile = `FROM node:22-alpine
-WORKDIR /app
-COPY . .
-RUN mkdir -p /app/data
-${buildCmd}ENV PORT=${port}
-ENV NODE_ENV=production
-EXPOSE ${port}
-${singleStartCmd}
-`;
-        fs.writeFileSync(dockerfilePath, generatedDockerfile, 'utf-8');
-        console.log(`[Docker] Automatisches Single-File Node Dockerfile für App ${appId} erstellt.`);
-      } else {
-        throw new Error('Kein Dockerfile oder package.json/server.js für interaktive App gefunden.');
-      }
+    let dockerfileName = 'Dockerfile';
+    if (!fs.existsSync(userDockerfile)) {
+      fs.writeFileSync(path.join(appDir, GENERATED_DOCKERFILE), generateDockerfile(appDir, port, options), 'utf-8');
+      dockerfileName = GENERATED_DOCKERFILE;
+      console.log(`[Docker] Dockerfile für App ${appId} automatisch erzeugt.`);
     }
 
     // 2. Build Docker Image
@@ -97,7 +131,7 @@ ${singleStartCmd}
     const tarStream = tar.pack(appDir);
     const buildStream = await this.docker.buildImage(tarStream, {
       t: imageName,
-      dockerfile: 'Dockerfile'
+      dockerfile: dockerfileName
     });
 
     // Wait for build to finish while capturing logs
@@ -109,6 +143,9 @@ ${singleStartCmd}
           try {
             fs.writeFileSync(path.join(path.dirname(appDir), 'build.log'), buildLogs.join(''), 'utf-8');
           } catch (_) {}
+          if (dockerfileName === GENERATED_DOCKERFILE) {
+            fs.rmSync(path.join(appDir, GENERATED_DOCKERFILE), { force: true });
+          }
           if (err) {
             const tail = buildLogs.slice(-12).join('');
             return reject(new Error(`Docker Build fehlgeschlagen:\n${tail || err.message}`));
@@ -174,6 +211,9 @@ ${singleStartCmd}
         },
         NetworkMode: config.dockerNetwork,
         Memory: config.dockerMemoryLimit,
+        NanoCpus: Math.round(config.dockerCpuLimit * 1e9),
+        PidsLimit: config.dockerPidsLimit,
+        SecurityOpt: ['no-new-privileges'],
         RestartPolicy: {
           Name: 'on-failure',
           MaximumRetryCount: 3
@@ -211,7 +251,8 @@ ${singleStartCmd}
       containerId: container.id,
       containerName,
       internalHost,
-      internalPort
+      internalPort,
+      containerPort: port
     };
   }
 
@@ -225,8 +266,12 @@ ${singleStartCmd}
       const inspect = await container.inspect();
       if (!inspect.State.Running) return null;
 
-      // 1. Check for bound host port on 127.0.0.1
+      // 1. Check for bound host port on 127.0.0.1 (the app's own container port first)
       const ports = inspect.NetworkSettings?.Ports || {};
+      const own = ports[`${fallbackPort}/tcp`];
+      if (own && own.length > 0 && own[0].HostPort) {
+        return { host: own[0].HostIp && own[0].HostIp !== '0.0.0.0' ? own[0].HostIp : '127.0.0.1', port: parseInt(own[0].HostPort, 10) };
+      }
       for (const [portSpec, bindings] of Object.entries(ports)) {
         if (bindings && bindings.length > 0 && bindings[0].HostPort) {
           return {

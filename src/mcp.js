@@ -76,7 +76,7 @@ function summarizeApp(a) {
     url: a.url,
     ttl: a.ttl,
     expiresAt: a.expires_at || null,
-    passwordProtected: !!a.password,
+    passwordProtected: !!(a.has_password ?? a.password),
     spa: !!a.spa,
     createdAt: a.created_at,
     lastHitAt: a.last_hit_at || undefined

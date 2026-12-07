@@ -1,4 +1,4 @@
-// SnapHost Client Controller (Enterprise Edition)
+// SnapHost Dashboard
 let currentApps = [];
 let systemInfo = {};
 let selectedFile = null;
@@ -10,7 +10,6 @@ const loginView = document.getElementById('login-view');
 const appView = document.getElementById('app-view');
 const loginForm = document.getElementById('login-form');
 const loginPassword = document.getElementById('login-password');
-const btnLogout = document.getElementById('btn-logout');
 
 // Mode Switcher Tabs
 const tabBtnFile = document.getElementById('tab-btn-file');
@@ -97,11 +96,41 @@ const ICONS = {
 // -------------------------------------------------------------
 // Toast & Utility Helpers
 // -------------------------------------------------------------
+// Escape untrusted text for HTML (element content and quoted attributes)
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// One place for status label + CSS class
+function statusInfo(app) {
+  switch (app.status) {
+    case 'stopped': return { text: 'Offline', cls: 'stopped' };
+    case 'error': return { text: 'Fehler', cls: 'error' };
+    case 'building': return { text: 'Baut...', cls: 'building' };
+    case 'expired': return { text: 'Abgelaufen', cls: 'expired' };
+    default: return { text: 'Online', cls: 'running' };
+  }
+}
+
+// Error, or a failed rebuild while the previous version keeps running
+function hasProblem(app) {
+  return app.status === 'error' || !!app.status_message;
+}
+
+const DEPLOY_BUTTON_HTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> <span>Bereitstellen</span>`;
+
 function showToast(message, type = 'info') {
   const container = document.getElementById('toast-container');
   const toast = document.createElement('div');
   toast.className = `toast ${type}`;
-  toast.innerHTML = `<span>${type === 'success' ? ICONS.check : ICONS.alert}</span> <span>${message}</span>`;
+  toast.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  toast.innerHTML = `<span>${type === 'success' ? ICONS.check : ICONS.alert}</span> <span>${escapeHtml(message)}</span>`;
   container.appendChild(toast);
   setTimeout(() => {
     toast.style.opacity = '0';
@@ -197,12 +226,6 @@ loginForm.addEventListener('submit', async (e) => {
   }
 });
 
-btnLogout.addEventListener('click', async () => {
-  await fetch('/auth/logout', { method: 'POST' });
-  showToast('Abgemeldet');
-  showLoginView();
-});
-
 // -------------------------------------------------------------
 // Mode Switcher (File Archive vs Raw Code)
 // -------------------------------------------------------------
@@ -268,9 +291,12 @@ async function loadSystemInfo() {
     const res = await fetch('/api/info');
     systemInfo = await res.json();
     if (systemInfo.success) {
-      navRootDomain.textContent = systemInfo.rootDomain === 'localhost'
-        ? '*.localhost:3000'
-        : `*.${systemInfo.rootDomain}`;
+      const appsDomain = systemInfo.rootDomain === 'localhost'
+        ? `localhost${location.port ? ':' + location.port : ''}`
+        : systemInfo.rootDomain;
+      navRootDomain.textContent = `*.${appsDomain}`;
+      const roleDomain = document.getElementById('sidebar-role-domain');
+      if (roleDomain) roleDomain.textContent = appsDomain;
       updateAiPromptGuide();
     }
   } catch (err) {
@@ -318,9 +344,9 @@ function handleFileSelect(file) {
 
   if (isHtml) {
     deployType.value = 'static';
-    fileSelectedName.innerHTML = `Ausgewählt: <strong>${file.name}</strong> (HTML Dokument)`;
+    fileSelectedName.innerHTML = `Ausgewählt: <strong>${escapeHtml(file.name)}</strong> (HTML Dokument)`;
   } else {
-    fileSelectedName.innerHTML = `Ausgewählt: <strong>${file.name}</strong> (${(file.size / 1024 / 1024).toFixed(2)} MB)`;
+    fileSelectedName.innerHTML = `Ausgewählt: <strong>${escapeHtml(file.name)}</strong> (${(file.size / 1024 / 1024).toFixed(2)} MB)`;
   }
 
   fileSelectedName.style.color = 'var(--text-primary)';
@@ -340,22 +366,21 @@ function handleFileSelect(file) {
 deployForm.addEventListener('submit', async (e) => {
   e.preventDefault();
 
-  btnDeploySubmit.disabled = true;
-  btnDeploySubmit.innerHTML = `<span>Bereitstellung läuft...</span>`;
+  const rawHtml = rawHtmlInput.value.trim();
+  if (activeTab === 'tab-file' ? !selectedFile : !rawHtml) {
+    showToast(activeTab === 'tab-file' ? 'Bitte zuerst eine Datei auswählen' : 'Bitte HTML-Code eingeben', 'error');
+    return;
+  }
 
   const formData = new FormData();
   if (deploySubdomain.value.trim()) formData.append('subdomain', deploySubdomain.value.trim());
   formData.append('ttl', deployTtl.value);
   formData.append('type', deployType.value);
+  if (activeTab === 'tab-file') formData.append('file', selectedFile);
+  else formData.append('html', rawHtml);
 
-  if (activeTab === 'tab-file') {
-    if (!selectedFile) return;
-    formData.append('file', selectedFile);
-  } else {
-    const rawHtml = rawHtmlInput.value.trim();
-    if (!rawHtml) return;
-    formData.append('html', rawHtml);
-  }
+  btnDeploySubmit.disabled = true;
+  btnDeploySubmit.innerHTML = `<span>Bereitstellung läuft...</span>`;
 
   try {
     const res = await fetch('/api/deploy', {
@@ -377,17 +402,17 @@ deployForm.addEventListener('submit', async (e) => {
       if (hintEl) hintEl.textContent = '(leer = Standard aus Dateiname)';
       fileSelectedName.textContent = 'Unterstützt ZIP-Dateien (Builds, Node.js Server) sowie einzelne .html Dokumente';
       fileSelectedName.style.color = '';
-      btnDeploySubmit.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> <span>Bereitstellen</span>`;
+      btnDeploySubmit.innerHTML = DEPLOY_BUTTON_HTML;
       loadApps();
     } else {
       showToast(data.error || 'Bereitstellungsfehler', 'error');
       btnDeploySubmit.disabled = false;
-      btnDeploySubmit.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> <span>Bereitstellen</span>`;
+      btnDeploySubmit.innerHTML = DEPLOY_BUTTON_HTML;
     }
   } catch (err) {
     showToast('Netzwerkfehler beim Upload', 'error');
     btnDeploySubmit.disabled = false;
-    btnDeploySubmit.innerHTML = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg> <span>Bereitstellen</span>`;
+    btnDeploySubmit.innerHTML = DEPLOY_BUTTON_HTML;
   }
 });
 
@@ -472,6 +497,7 @@ async function loadApps() {
     }
   } catch (err) {
     console.error('Fehler beim Abrufen der Bereitstellungen', err);
+    showToast('Bereitstellungen konnten nicht geladen werden', 'error');
   }
 }
 
@@ -495,7 +521,6 @@ function renderApps(apps) {
 
   // Filter category
   let filtered = apps.filter(a => {
-    if (currentFilter === 'running') return a.status === 'running';
     if (currentFilter === 'static') return a.type === 'static';
     if (currentFilter === 'docker') return a.type === 'docker';
     if (currentFilter === 'expiring') return a.expires_at && new Date(a.expires_at).getTime() < next24h && a.status !== 'expired';
@@ -524,13 +549,8 @@ function renderApps(apps) {
     appsList.className = 'deployments-table-wrapper';
     const rows = filtered.map(app => {
       const timeInfo = formatRemainingTime(app.expires_at);
-      const isError = app.status === 'error' || (app.status_message && app.status !== 'running');
-      let statusText = 'Online';
-      let statusClass = 'running';
-      if (app.status === 'stopped') { statusText = 'Offline'; statusClass = 'stopped'; }
-      else if (app.status === 'error') { statusText = 'Fehler'; statusClass = 'error'; }
-      else if (app.status === 'building') { statusText = 'Baut...'; statusClass = 'building'; }
-      else if (app.status === 'expired') { statusText = 'Abgelaufen'; statusClass = 'expired'; }
+      const isError = hasProblem(app);
+      const { text: statusText, cls: statusClass } = statusInfo(app);
 
       const lastActive = app.last_hit_at 
         ? new Date(app.last_hit_at).toLocaleString('de-DE') 
@@ -548,7 +568,7 @@ function renderApps(apps) {
             <div class="table-cell-title">
               <div style="display:flex;align-items:center;gap:0.4rem;min-width:0;">
                 <span class="table-title-link" onclick="openAppDetails('${app.id}')">${escapeHtml(app.title || app.subdomain)}</span>
-                ${app.password ? `
+                ${app.has_password ? `
                   <span class="badge-lock" title="Passwortgeschützt – Klicken zum Bearbeiten" style="cursor:pointer;" onclick="event.stopPropagation(); openAppDetails('${app.id}', 'tab-details-settings')">
                     <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
                     <span>Geschützt</span>
@@ -617,15 +637,8 @@ function renderApps(apps) {
     appsList.className = 'deployments-grid';
     appsList.innerHTML = filtered.map(app => {
       const timeInfo = formatRemainingTime(app.expires_at);
-      const isError = app.status === 'error' || (app.status_message && app.status !== 'running');
-      const isStopped = app.status === 'stopped';
-
-      let statusText = 'Online';
-      let statusClass = 'running';
-      if (app.status === 'stopped') { statusText = 'Offline'; statusClass = 'stopped'; }
-      else if (app.status === 'error') { statusText = 'Fehler'; statusClass = 'error'; }
-      else if (app.status === 'building') { statusText = 'Baut...'; statusClass = 'building'; }
-      else if (app.status === 'expired') { statusText = 'Abgelaufen'; statusClass = 'expired'; }
+      const isError = hasProblem(app);
+      const { text: statusText, cls: statusClass } = statusInfo(app);
 
       return `
         <div class="deployment-card" data-id="${app.id}">
@@ -633,7 +646,7 @@ function renderApps(apps) {
             <div class="status-badge-inline">
               <span class="status-dot ${statusClass}"></span>
               <span style="font-weight:600;">${escapeHtml(app.title || app.subdomain)}</span>
-              ${app.password ? `
+              ${app.has_password ? `
                 <span class="badge-lock" title="Passwortgeschützt – Klicken zum Bearbeiten" style="cursor:pointer;" onclick="event.stopPropagation(); openAppDetails('${app.id}', 'tab-details-settings')">
                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
                   <span>Geschützt</span>
@@ -756,7 +769,7 @@ function setPreviewDevice(device) {
 // QR Code Display Modal
 // -------------------------------------------------------------
 window.openQrModal = function(url, subdomain) {
-  qrAppName.textContent = `Scannen Sie diesen Code, um ${subdomain} auf Mobilgeräten zu öffnen:`;
+  qrAppName.textContent = `Scanne den Code, um ${subdomain} auf dem Handy zu öffnen:`;
   qrUrlText.textContent = url;
   // High contrast clean QR code for phone cameras
   const encoded = encodeURIComponent(url);
@@ -767,83 +780,10 @@ window.openQrModal = function(url, subdomain) {
 };
 
 // -------------------------------------------------------------
-// App Management Actions (Rename, TTL, Logs, Delete)
+// App Management Actions (Delete)
 // -------------------------------------------------------------
-window.openRenameModal = function(id, currentSubdomain) {
-  document.getElementById('rename-app-id').value = id;
-  document.getElementById('rename-subdomain').value = currentSubdomain;
-  document.getElementById('modal-rename').classList.remove('hidden');
-};
-
-document.getElementById('rename-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const id = document.getElementById('rename-app-id').value;
-  const subdomain = document.getElementById('rename-subdomain').value.trim();
-
-  try {
-    const res = await fetch(`/api/apps/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subdomain })
-    });
-    const data = await res.json();
-    if (data.success) {
-      showToast('Subdomain aktualisiert', 'success');
-      document.getElementById('modal-rename').classList.add('hidden');
-      loadApps();
-    } else {
-      showToast(data.error || 'Fehler beim Aktualisieren', 'error');
-    }
-  } catch (_) {
-    showToast('Netzwerkfehler', 'error');
-  }
-});
-
-window.openTtlModal = function(id) {
-  document.getElementById('ttl-app-id').value = id;
-  document.getElementById('modal-ttl').classList.remove('hidden');
-};
-
-document.getElementById('ttl-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const id = document.getElementById('ttl-app-id').value;
-  const ttl = document.getElementById('ttl-select').value;
-
-  try {
-    const res = await fetch(`/api/apps/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ttl })
-    });
-    const data = await res.json();
-    if (data.success) {
-      showToast('Gültigkeitsdauer aktualisiert', 'success');
-      document.getElementById('modal-ttl').classList.add('hidden');
-      loadApps();
-    } else {
-      showToast(data.error || 'Fehler beim Anpassen', 'error');
-    }
-  } catch (_) {
-    showToast('Netzwerkfehler', 'error');
-  }
-});
-
-window.openLogsModal = async function(id, subdomain) {
-  document.getElementById('logs-title').textContent = `Container Protokoll: ${subdomain}`;
-  document.getElementById('logs-content').textContent = 'Lade Protokoll-Stream...';
-  document.getElementById('modal-logs').classList.remove('hidden');
-
-  try {
-    const res = await fetch(`/api/apps/${id}/logs`);
-    const data = await res.json();
-    document.getElementById('logs-content').textContent = data.logs || 'Keine Log-Einträge vorhanden.';
-  } catch (err) {
-    document.getElementById('logs-content').textContent = 'Fehler beim Abrufen der Logs.';
-  }
-};
-
 window.deleteApp = async function(id, subdomain) {
-  if (!confirm(`Möchten Sie das Deployment '${subdomain}' unwiderruflich löschen?`)) return;
+  if (!confirm(`'${subdomain}' wirklich löschen? Dateien, Versionen und Daten werden entfernt.`)) return;
 
   try {
     const res = await fetch(`/api/apps/${id}`, { method: 'DELETE' });
@@ -874,11 +814,6 @@ let currentAiPromptMode = 'cli'; // 'cli' (default) or 'api'
 let cachedDeployMd = '';
 let cachedDeployCliMd = '';
 
-document.getElementById('btn-ai-guide')?.addEventListener('click', () => {
-  updateAiPromptGuide();
-  document.getElementById('modal-ai-guide')?.classList.remove('hidden');
-});
-
 function getQuickstartServerUrl() {
   if (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null') {
     return window.location.origin;
@@ -894,281 +829,16 @@ function getQuickstartServerUrl() {
   return `${protocol}${root}`;
 }
 
-function generateCliPrompt(serverUrl, appsDomain, rawDeployCliMd) {
-  if (rawDeployCliMd) {
-    let text = rawDeployCliMd;
-    const hostOnly = serverUrl.replace(/^https?:\/\//, '');
-    text = text.replace(/https:\/\/DEINE_SNAPHOST_DOMAIN/g, serverUrl);
-    text = text.replace(/<slug>\.DEINE_SNAPHOST_DOMAIN/g, `<slug>.${appsDomain}`);
-    text = text.replace(/DEINE_SNAPHOST_DOMAIN/g, hostOnly);
-    return text;
-  }
-
-  return `# SnapHost – Dokumentation & CLI-Leitfaden
-
-SnapHost ist eine private Self-Hosted Cloud- & Deployment-Plattform (ähnlich wie Vercel, Railway oder Coolify) auf eigenem Server.
-Web-Projekte und Container werden hierüber direkt per Terminal mit der SnapHost CLI (\`npx snaphost\` oder global \`snaphost\`) bereitgestellt und verwaltet.
-
-- **Server Basis-URL:** ${serverUrl}
-- **Bereitgestellte Apps laufen unter:** https://<slug>.${appsDomain}
-
----
-
-## 🚀 1. Projekt bereitstellen (Deploy)
-
-Die CLI erkennt automatisch den Build-Ordner (\`./dist\`, \`./build\`, \`./out\`) oder nutzt das aktuelle Verzeichnis:
-
-### Frontend / Statische Webseiten (HTML, CSS, JS, Vite, React, Vue, Svelte):
-\`\`\`bash
-# Projekt bauen (falls nötig):
-npm run build
-
-# Automatischer Deploy (sucht dist/ oder aktuelles Verzeichnis):
-npx snaphost deploy
-
-# Gezielt den Build-Ordner mit Subdomain und dauerhafter Laufzeit bereitstellen:
-npx snaphost deploy ./dist --slug mein-projekt --ttl permanent
-
-# Optional mit HTTP Basic Auth Passwortschutz:
-npx snaphost deploy ./dist --slug mein-projekt --password geheim
-\`\`\`
-
-### Fullstack / Backend / Multiplayer (Node.js, Express, WebSockets, Docker):
-\`\`\`bash
-# Im Projektverzeichnis ausführen (package.json mit "start"-Script erforderlich):
-npx snaphost deploy . --slug mein-backend --ttl permanent
-\`\`\`
-
----
-
-## 🔍 2. Logs & Debugging (Fehleranalyse)
-
-Falls ein Container oder eine Web-App nach dem Start Fehler meldet oder nicht erreichbar ist, können die Logs direkt über die CLI ausgelesen werden:
-
-\`\`\`bash
-# Live-Logs der Anwendung / des Containers abrufen (letzte 100 Zeilen):
-npx snaphost logs mein-projekt --tail 100
-
-# Status, Port, Version, interne URL und Container-ID prüfen:
-npx snaphost status mein-projekt
-\`\`\`
-
----
-
-## 🔄 3. Verwaltung & Lifecycle
-
-\`\`\`bash
-# Container neu starten (z. B. nach Konfigurationsanpassungen):
-npx snaphost restart mein-projekt
-
-# Container komplett neu bauen (Rebuild aus hochgeladenem Code):
-npx snaphost rebuild mein-projekt
-
-# Sofortiges Rollback zur vorherigen stabilen Version:
-npx snaphost rollback mein-projekt
-
-# Quellcode herunterladen & entpacken (z. B. für Weiterentwicklung oder KI-Bearbeitung):
-npx snaphost pull mein-projekt
-# Optional in einen bestimmten Zielordner:
-npx snaphost pull mein-projekt ./zielordner
-
-# Persistente Datenbank (/data) prüfen & SQLite-Tabellen anzeigen:
-npx snaphost data mein-projekt
-
-# Datenbank & Daten lokal herunterladen:
-npx snaphost data pull mein-projekt
-
-# Speicher zurücksetzen (leeren):
-npx snaphost data reset mein-projekt
-
-# App / Container anhalten (offline nehmen):
-npx snaphost stop mein-projekt
-
-# Angehaltene App wieder online schalten:
-npx snaphost start mein-projekt
-
-# Bereitstellung endgültig löschen:
-npx snaphost delete mein-projekt
-
-# Alle aktiven Bereitstellungen auflisten:
-npx snaphost list
-
-# Live-URL direkt im Browser öffnen:
-npx snaphost open mein-projekt
-\`\`\`
-
----
-
-## ⚙️ 4. Projektkonfiguration (\`deploy.json\`)
-
-Im Projektverzeichnis kann optional eine \`deploy.json\` hinterlegt werden:
-
-\`\`\`json
-{
-  "name": "mein-projekt",
-  "type": "docker",
-  "port": 3000,
-  "spa": true,
-  "env": {
-    "NODE_ENV": "production"
-  }
-}
-\`\`\`
-
-### Technische Vorgaben für Apps & Container:
-- **Port:** Node.js-Server lauschen auf \`process.env.PORT\` (Fallback: \`3000\`) und binden an \`0.0.0.0\`:
-  \`const port = process.env.PORT || 3000; server.listen(port, '0.0.0.0');\`
-- **Persistente Datenbank / Speicher:** Der Ordner \`/data\` bzw. \`./data\` (und Umgebungsvariable \`process.env.DATA_DIR\`, \`process.env.DATABASE_PATH = /app/data/app.db\`) ist dauerhaft persistent gemountet. Alle Daten (z. B. SQLite-Tabellen oder JSON-Dateien) bleiben bei jedem Deploy und Rebuild erhalten. Keine Passwörter oder externe Datenbanken nötig!
-- **WebSockets:** Nutzen denselben HTTP-Server und Port wie die Web-App.
-- **Dateipfade:** In HTML/CSS stets relative Pfade verwenden (z. B. \`./app.js\`, nicht \`/app.js\`).
-- \`node_modules\` und \`.git\` werden von der CLI automatisch vom Upload ausgeschlossen.
-
----
-
-## 💾 5. Persistente Datenbank & Speicher (Zero-Config)
-
-SnapHost stellt für jeden Docker- bzw. Node.js-Container automatisch ein persistentes Volume unter \`/data\` und \`./data\` bereit. Alle Daten darin bleiben bei neuen Versionen, Rebuilds und Rollbacks dauerhaft erhalten:
-
-- **Umgebungsvariablen:**
-  - \`process.env.DATA_DIR\` (\`/app/data\`)
-  - \`process.env.DATABASE_PATH\` (\`/app/data/app.db\`)
-- **Verwendung in Node.js mit SQLite (\`better-sqlite3\`):**
-  \`\`\`javascript
-  import Database from 'better-sqlite3';
-  import path from 'path';
-
-  const dbPath = process.env.DATABASE_PATH || path.join(process.cwd(), 'data', 'app.db');
-  const db = new Database(dbPath);
-
-  // Tabellen anlegen (bleiben dauerhaft erhalten):
-  db.exec(\`
-    CREATE TABLE IF NOT EXISTS highscores (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      player TEXT,
-      score INTEGER,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
-  \`);
-  \`\`\`
-- **Live-Inspektion:** Die Tabellen und Zeilen können direkt im WebUI-Inspector unter dem Tab **"Speicher & DB"** oder per Terminal (\`npx snaphost data <slug>\`) eingesehen werden.
-
----
-
-## 🔐 6. Authentifizierung & CLI-Setup
-
-Die SnapHost CLI liest Zugangsdaten automatisch aus der lokalen Konfiguration (\`~/.snaphost/config.json\`) oder Umgebungsvariablen.
-
-- **Status prüfen:**
-  \`\`\`bash
-  npx snaphost whoami
-  \`\`\`
-- **Einmalig anmelden:**
-  \`\`\`bash
-  npx snaphost login --server ${serverUrl}
-  \`\`\`
-  *(Alternativ über Umgebungsvariablen: \`SNAPHOST_SERVER=${serverUrl}\` und \`SNAPHOST_TOKEN=<token>\`)*
-
-Nach erfolgreichem Deployment ist das Projekt unter \`https://<slug>.${appsDomain}\` erreichbar.
-`;
-}
-
-function generateApiPrompt(serverUrl, appsDomain, apiKey, rawDeployMd) {
-  if (rawDeployMd) {
-    let text = rawDeployMd;
-    const hostOnly = serverUrl.replace(/^https?:\/\//, '');
-    text = text.replace(/https:\/\/DEINE_SNAPHOST_DOMAIN/g, serverUrl);
-    text = text.replace(/<slug>\.DEINE_SNAPHOST_DOMAIN/g, `<slug>.${appsDomain}`);
-    text = text.replace(/DEINE_SNAPHOST_DOMAIN/g, hostOnly);
-    if (apiKey && apiKey !== '$DEPLOY_TOKEN') {
-      text = text.replace(/DEIN_API_KEY/g, apiKey);
-    }
-    return text;
-  }
-
-  const endpoint = `${serverUrl}/api/deploy`;
-  const baseApi = `${serverUrl}/api`;
-
-  return `# SnapHost – REST-API Dokumentation & Deployment-Referenz
-
-SnapHost ist eine private Self-Hosted Cloud-Plattform auf eigenem Server (\`${serverUrl}\`).
-Bereitgestellte Apps laufen unter: \`https://<slug>.${appsDomain}\`
-Header für Authentifizierung: \`Authorization: Bearer ${apiKey}\`
-
----
-
-## 1. Bereitstellen per cURL (POST /api/deploy)
-
-### A. ZIP-Archiv hochladen:
-curl -sS -X POST "${endpoint}" \\
-  -H "Authorization: Bearer ${apiKey}" \\
-  -F "file=@bundle.zip" \\
-  -F "slug=mein-spiel" \\
-  -F "type=auto" \\
-  -F "ttl=permanent"
-
-### B. Einzelne HTML-Datei:
-curl -sS -X POST "${endpoint}" \\
-  -H "Authorization: Bearer ${apiKey}" \\
-  -F "file=@index.html" \\
-  -F "slug=mein-spiel"
-
----
-
-## 2. Debugging & Wartung per API
-
-### Live-Logs lesen (Debugging bei Fehlern oder 502 Bad Gateway):
-curl -sS -X GET "${baseApi}/apps/mein-spiel/logs?tail=150" \\
-  -H "Authorization: Bearer ${apiKey}"
-
-### Container neu starten:
-curl -sS -X POST "${baseApi}/apps/mein-spiel/restart" \\
-  -H "Authorization: Bearer ${apiKey}"
-
-### Container neu bauen (Rebuild):
-curl -sS -X POST "${baseApi}/apps/mein-spiel/rebuild" \\
-  -H "Authorization: Bearer ${apiKey}"
-
-### Rollback zur vorherigen Version:
-curl -sS -X POST "${baseApi}/apps/mein-spiel/rollback" \\
-  -H "Authorization: Bearer ${apiKey}"
-
-### Status abrufen:
-curl -sS -X GET "${baseApi}/apps/mein-spiel" \\
-  -H "Authorization: Bearer ${apiKey}"
-
-### Alle Apps auflisten:
-curl -sS -X GET "${baseApi}/apps" \\
-  -H "Authorization: Bearer ${apiKey}"
-
-### Quellcode als ZIP herunterladen:
-curl -sS -O -J -H "Authorization: Bearer ${apiKey}" "${baseApi}/apps/mein-spiel/download"
-
-### Persistente Datenbank / Speicher (/data) abfragen:
-curl -sS -X GET "${baseApi}/apps/mein-spiel/data" \
-  -H "Authorization: Bearer ${apiKey}"
-
-### Datensätze einer SQLite-Tabelle lesen:
-curl -sS -X GET "${baseApi}/apps/mein-spiel/data/table?table=highscores" \
-  -H "Authorization: Bearer ${apiKey}"
-
-### Datenbank & Dateien als ZIP herunterladen:
-curl -sS -O -J -H "Authorization: Bearer ${apiKey}" "${baseApi}/apps/mein-spiel/data/download"
-
-### Speicher zurücksetzen (Reset):
-curl -sS -X DELETE "${baseApi}/apps/mein-spiel/data" \
-  -H "Authorization: Bearer ${apiKey}"
-
-### App löschen:
-curl -sS -X DELETE "${baseApi}/apps/mein-spiel" \\
-  -H "Authorization: Bearer ${apiKey}"
-
----
-
-## 3. PowerShell Skript (Alternative):
-# Windows PowerShell
-Invoke-WebRequest ${serverUrl}/deploy.ps1 -OutFile deploy.ps1
-.\\deploy.ps1 .\\dist -Slug mein-spiel -Ttl permanent
-`;
+// Fill the server's DEPLOY-CLI.md / DEPLOY.md template. Keys are never embedded:
+// the prompt always refers to $DEPLOY_TOKEN.
+function fillPromptTemplate(rawMd, serverUrl, appsDomain) {
+  if (!rawMd) return 'Anleitung wird geladen …';
+  const hostOnly = serverUrl.replace(/^https?:\/\//, '');
+  return rawMd
+    .replace(/https:\/\/DEINE_SNAPHOST_DOMAIN/g, serverUrl)
+    .replace(/<slug>\.DEINE_SNAPHOST_DOMAIN/g, `<slug>.${appsDomain}`)
+    .replace(/DEINE_SNAPHOST_DOMAIN/g, hostOnly)
+    .replace(/DEIN_API_KEY/g, '$DEPLOY_TOKEN');
 }
 
 function setAiPromptMode(mode) {
@@ -1195,14 +865,8 @@ function renderAiPrompt() {
   if (!codeEl) return;
   const serverUrl = getQuickstartServerUrl();
   const hostOnly = serverUrl.replace(/^https?:\/\//, '');
-  const appsDomain = systemInfo.rootDomain || hostOnly;
-  const apiKey = systemInfo.sampleApiKey || '$DEPLOY_TOKEN';
-
-  if (currentAiPromptMode === 'cli') {
-    codeEl.textContent = generateCliPrompt(serverUrl, appsDomain, cachedDeployCliMd);
-  } else {
-    codeEl.textContent = generateApiPrompt(serverUrl, appsDomain, apiKey, cachedDeployMd);
-  }
+  const appsDomain = systemInfo.rootDomain && systemInfo.rootDomain !== 'localhost' ? systemInfo.rootDomain : hostOnly;
+  codeEl.textContent = fillPromptTemplate(currentAiPromptMode === 'cli' ? cachedDeployCliMd : cachedDeployMd, serverUrl, appsDomain);
 }
 
 async function updateAiPromptGuide() {
@@ -1277,11 +941,6 @@ if (btnCloseKeyAlert && newKeySuccessBox) {
   });
 }
 
-document.getElementById('btn-api-keys')?.addEventListener('click', () => {
-  loadApiKeys();
-  document.getElementById('modal-api-keys').classList.remove('hidden');
-});
-
 async function loadApiKeys() {
   const list = document.getElementById('api-keys-list');
   try {
@@ -1311,7 +970,7 @@ async function loadApiKeys() {
               </div>
             </div>
             <div class="token-actions">
-              <button class="btn btn-danger btn-sm" onclick="deleteApiKey('${k.id}', '${escapeHtml(k.name)}')">
+              <button class="btn btn-danger btn-sm" data-delete-key="${escapeHtml(k.id)}" data-key-name="${escapeHtml(k.name)}">
                 <span>Widerrufen</span>
               </button>
             </div>
@@ -1360,6 +1019,11 @@ document.getElementById('create-key-form').addEventListener('submit', async (e) 
   }
 });
 
+document.getElementById('api-keys-list')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-delete-key]');
+  if (btn) deleteApiKey(btn.dataset.deleteKey, btn.dataset.keyName);
+});
+
 window.deleteApiKey = async function(id, name = 'diesen') {
   if (!confirm(`Möchten Sie den API-Schlüssel '${name}' wirklich unwiderruflich widerrufen / sperren? Alle Skripte und Agenten, die diesen Schlüssel nutzen, verlieren sofort den Zugriff.`)) return;
   try {
@@ -1399,12 +1063,7 @@ window.openAppDetails = async function(appId, initialTab = 'overview') {
     document.getElementById('details-app-title').textContent = app.title || app.subdomain;
     
     const pill = document.getElementById('details-status-pill');
-    let statusText = 'Online';
-    let statusClass = 'running';
-    if (app.status === 'stopped') { statusText = 'Offline'; statusClass = 'stopped'; }
-    else if (app.status === 'error') { statusText = 'Fehler'; statusClass = 'error'; }
-    else if (app.status === 'building') { statusText = 'Baut...'; statusClass = 'building'; }
-    else if (app.status === 'expired') { statusText = 'Abgelaufen'; statusClass = 'expired'; }
+    const { text: statusText, cls: statusClass } = statusInfo(app);
     pill.className = `status-badge ${statusClass}`;
     pill.textContent = statusText;
 
@@ -1415,7 +1074,7 @@ window.openAppDetails = async function(appId, initialTab = 'overview') {
     document.getElementById('details-version-badge').textContent = `v${app.version || 1}`;
 
     const lockBadge = document.getElementById('details-lock-badge');
-    if (app.password) {
+    if (app.has_password) {
       lockBadge.classList.remove('hidden');
     } else {
       lockBadge.classList.add('hidden');
@@ -1430,8 +1089,12 @@ window.openAppDetails = async function(appId, initialTab = 'overview') {
     // Populate Overview Tab
     const errorBox = document.getElementById('details-error-box');
     const errorText = document.getElementById('details-error-text');
-    if (app.status === 'error' || (app.status_message && app.status !== 'running')) {
+    if (hasProblem(app)) {
       errorBox.classList.remove('hidden');
+      errorBox.classList.toggle('is-warning', app.status === 'running');
+      document.getElementById('details-error-title').textContent = app.status === 'running'
+        ? 'Letzter Build fehlgeschlagen, die vorherige Version läuft weiter'
+        : 'Fehler beim Bauen oder Ausführen';
       errorText.textContent = app.status_message || 'Beim Build- oder Startprozess ist ein Fehler aufgetreten.';
     } else {
       errorBox.classList.add('hidden');
@@ -1441,11 +1104,11 @@ window.openAppDetails = async function(appId, initialTab = 'overview') {
     const timeInfo = formatRemainingTime(app.expires_at);
     document.getElementById('kv-ttl').textContent = timeInfo.text;
     document.getElementById('kv-version').textContent = `v${app.version || 1}`;
-    document.getElementById('kv-password').textContent = app.password ? 'Aktiv (Geschützt)' : 'Öffentlich';
+    document.getElementById('kv-password').textContent = app.has_password ? 'Aktiv (Geschützt)' : 'Öffentlich';
     document.getElementById('kv-last-hit').textContent = app.last_hit_at ? new Date(app.last_hit_at).toLocaleString('de-DE') : 'Noch nie';
     document.getElementById('kv-created-at').textContent = app.created_at ? new Date(app.created_at).toLocaleString('de-DE') : '--';
     document.getElementById('kv-container-id').textContent = app.container_id ? app.container_id.slice(0, 12) : (app.type === 'static' ? 'Keiner (Statisch)' : '--');
-    document.getElementById('kv-port').textContent = app.type === 'static' ? 'N/A' : (app.internal_port || app.port || 3000);
+    document.getElementById('kv-port').textContent = app.type === 'static' ? 'N/A' : (app.container_port || 3000);
 
     const powerLabel = document.getElementById('btn-action-power-label');
     powerLabel.textContent = app.status === 'stopped' ? 'Wieder online stellen' : 'Offline nehmen';
@@ -1467,16 +1130,20 @@ window.openAppDetails = async function(appId, initialTab = 'overview') {
     document.getElementById('settings-title').value = app.title || '';
     document.getElementById('settings-subdomain').value = app.subdomain || '';
     document.getElementById('settings-ttl').value = '';
-    document.getElementById('settings-password').value = app.password || '';
+    const pwInput = document.getElementById('settings-password');
+    pwInput.value = '';
+    pwInput.placeholder = app.has_password ? 'Gesetzt. Leer lassen, um es zu behalten' : 'leer = öffentlich zugänglich';
+    document.getElementById('settings-password-remove').checked = false;
+    document.getElementById('settings-password-remove-row').classList.toggle('hidden', !app.has_password);
     document.getElementById('settings-spa').checked = !!app.spa;
 
     const dockerGroup = document.getElementById('details-docker-settings-group');
     if (app.type === 'docker') {
       dockerGroup.classList.remove('hidden');
-      document.getElementById('settings-port').value = app.internal_port || app.port || '';
+      document.getElementById('settings-port').value = app.container_port || '';
       document.getElementById('settings-start').value = app.start_cmd || '';
       document.getElementById('settings-build').value = app.build_cmd || '';
-      document.getElementById('settings-env').value = app.env_vars || '';
+      document.getElementById('settings-env').value = envToLines(app.env_vars);
     } else {
       dockerGroup.classList.add('hidden');
     }
@@ -1497,6 +1164,17 @@ window.openAppDetails = async function(appId, initialTab = 'overview') {
     showToast('Fehler beim Laden der App-Details', 'error');
   }
 };
+
+// env_vars is stored as JSON; the dashboard edits it as KEY=VALUE lines
+function envToLines(envJson) {
+  if (!envJson) return '';
+  try {
+    const obj = typeof envJson === 'string' ? JSON.parse(envJson) : envJson;
+    return Object.entries(obj || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  } catch (_) {
+    return String(envJson);
+  }
+}
 
 function switchInspectorTab(targetKey) {
   const targetId = targetKey.startsWith('tab-details-') ? targetKey : `tab-details-${targetKey}`;
@@ -1888,10 +1566,14 @@ window.loadAppData = async function(appId) {
             if (pag) pag.textContent = '0 Tabellen';
           } else {
             pillsEl.innerHTML = st.sqlite.tables.map((t, idx) => `
-              <button type="button" class="btn btn-secondary btn-xs ${idx === 0 ? 'active' : ''}" id="btn-tbl-${escapeHtml(t.name)}" onclick="loadSqliteTable('${targetAppId}', '${escapeHtml(st.sqlite.file)}', '${escapeHtml(t.name)}')">
+              <button type="button" class="btn btn-secondary btn-xs ${idx === 0 ? 'active' : ''}" data-table="${escapeHtml(t.name)}">
                 ${escapeHtml(t.name)} (${t.rowCount})
               </button>
             `).join('');
+            pillsEl.onclick = (e) => {
+              const btn = e.target.closest('[data-table]');
+              if (btn) loadSqliteTable(targetAppId, st.sqlite.file, btn.dataset.table);
+            };
 
             // Load first table by default
             loadSqliteTable(targetAppId, st.sqlite.file, st.sqlite.tables[0].name);
@@ -1915,7 +1597,7 @@ window.loadSqliteTable = async function(appId, file, tableName) {
   file = file || 'app.db';
 
   document.querySelectorAll('#data-sqlite-table-pills button').forEach(b => {
-    b.classList.toggle('active', b.id === `btn-tbl-${tableName}`);
+    b.classList.toggle('active', b.dataset.table === tableName);
   });
 
   const thead = document.getElementById('data-sqlite-thead');
@@ -1945,7 +1627,7 @@ window.loadSqliteTable = async function(appId, file, tableName) {
     }
 
     if (thead) {
-      thead.innerHTML = `<tr>${columns.map(c => `<th>${escapeHtml(c.name)} ${c.pk ? '<span style="color:var(--primary);font-size:0.7rem;">(PK)</span>' : ''}</th>`).join('')}</tr>`;
+      thead.innerHTML = `<tr>${columns.map(c => `<th>${escapeHtml(c.name)} ${c.pk ? '<span style="color:var(--text-secondary);font-size:0.7rem;">(PK)</span>' : ''}</th>`).join('')}</tr>`;
     }
 
     if (tbody) {
@@ -2004,9 +1686,13 @@ document.getElementById('details-settings-form').addEventListener('submit', asyn
   const updates = {
     title: document.getElementById('settings-title').value.trim(),
     subdomain: document.getElementById('settings-subdomain').value.trim(),
-    password: document.getElementById('settings-password').value,
     spa: document.getElementById('settings-spa').checked
   };
+
+  // The current password is never sent to the browser: only send a new one or an explicit removal
+  const newPassword = document.getElementById('settings-password').value;
+  if (document.getElementById('settings-password-remove').checked) updates.password = '';
+  else if (newPassword) updates.password = newPassword;
 
   const ttlVal = document.getElementById('settings-ttl').value;
   if (ttlVal) updates.ttl = ttlVal;
@@ -2027,7 +1713,13 @@ document.getElementById('details-settings-form').addEventListener('submit', asyn
     });
     const data = await res.json();
     if (data.success) {
-      showToast('Einstellungen erfolgreich gespeichert', 'success');
+      const containerChanged = activeInspectorApp.type === 'docker' && (
+        String(updates.port || activeInspectorApp.container_port || '') !== String(activeInspectorApp.container_port || '') ||
+        updates.start !== (activeInspectorApp.start_cmd || '') ||
+        updates.build !== (activeInspectorApp.build_cmd || '') ||
+        updates.env !== envToLines(activeInspectorApp.env_vars)
+      );
+      showToast(containerChanged ? 'Gespeichert. Mit "Neu bauen" werden die Container-Einstellungen aktiv.' : 'Einstellungen gespeichert', 'success');
       await openAppDetails(activeInspectorApp.id, 'settings');
       loadApps();
     } else {
@@ -2142,6 +1834,23 @@ async function handleHashRoute() {
 }
 
 window.addEventListener('hashchange', handleHashRoute);
+
+// Mobile: sidebar as drawer
+const sidebarEl = document.querySelector('.sidebar');
+const sidebarBackdrop = document.getElementById('sidebar-backdrop');
+const btnMobileMenu = document.getElementById('btn-mobile-menu');
+
+function setDrawer(open) {
+  sidebarEl?.classList.toggle('is-open', open);
+  sidebarBackdrop?.classList.toggle('hidden', !open);
+  btnMobileMenu?.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+btnMobileMenu?.addEventListener('click', () => setDrawer(!sidebarEl.classList.contains('is-open')));
+sidebarBackdrop?.addEventListener('click', () => setDrawer(false));
+sidebarEl?.addEventListener('click', (e) => {
+  if (e.target.closest('.sidebar-nav-item, .nav-icon-btn')) setDrawer(false);
+});
 
 // Sidebar Navigation Items
 document.getElementById('nav-item-apps')?.addEventListener('click', (e) => {
@@ -2336,8 +2045,8 @@ window.submitPasswordChange = async function() {
     currentInput?.focus();
     return;
   }
-  if (!newPassword || newPassword.trim().length < 4) {
-    showError('Neues Passwort muss mindestens 4 Zeichen lang sein');
+  if (!newPassword || newPassword.trim().length < 8) {
+    showError('Das neue Passwort muss mindestens 8 Zeichen lang sein');
     newInput?.focus();
     return;
   }
@@ -2383,11 +2092,8 @@ document.getElementById('btn-sidebar-password')?.addEventListener('click', () =>
   openChangePasswordModal();
 });
 
-document.getElementById('btn-nav-password')?.addEventListener('click', () => {
-  openChangePasswordModal();
-});
-
-document.getElementById('btn-submit-change-password')?.addEventListener('click', () => {
+document.getElementById('form-change-password')?.addEventListener('submit', (e) => {
+  e.preventDefault();
   submitPasswordChange();
 });
 
@@ -2403,11 +2109,17 @@ document.getElementById('btn-sidebar-logout')?.addEventListener('click', async (
 document.addEventListener('keydown', (e) => {
   // Esc to close active modals
   if (e.key === 'Escape') {
-    document.querySelectorAll('.modal-overlay:not(.hidden)').forEach(modal => {
-      modal.classList.add('hidden');
-    });
-    previewIframe.src = 'about:blank';
-    stopLogPolling();
+    if (sidebarEl?.classList.contains('is-open')) {
+      setDrawer(false);
+      return;
+    }
+    const open = [...document.querySelectorAll('.modal-overlay:not(.hidden)')];
+    const top = open[open.length - 1];
+    if (top) {
+      top.classList.add('hidden');
+      if (top.id === 'modal-preview') previewIframe.src = 'about:blank';
+      if (top.id === 'modal-app-details') stopLogPolling();
+    }
   }
 
   // Ctrl+K or / to search
@@ -2435,12 +2147,6 @@ document.querySelectorAll('.modal-overlay').forEach(modal => {
     }
   });
 });
-
-// Utility
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
 
 // Initialize
 checkAuth();

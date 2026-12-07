@@ -16,6 +16,7 @@ import { authRouter } from './routes/auth.js';
 import { apiRouter } from './routes/api.js';
 import { requireAuth } from './middleware/auth.js';
 import { createHttpHandler } from './mcp.js';
+import { escapeHtml } from './utils/html.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +24,10 @@ const rootDir = path.resolve(__dirname, '..');
 const publicDir = path.join(rootDir, 'public');
 
 const app = express();
+
+// Behind NPM / Cloudflare: trust the proxy so req.secure (Secure cookie) and req.ip are correct
+app.set('trust proxy', config.trustProxy);
+app.disable('x-powered-by');
 
 // Standard middlewares (headers only, do not consume body stream before proxying)
 app.use(cookieParser());
@@ -92,7 +97,8 @@ app.use(async (req, res, next) => {
     }
 
     if (appRecord.status === 'error') {
-      return res.status(500).send(renderNotFoundPage(subdomain, `App konnte nicht gestartet werden (Build-Fehler). ${appRecord.status_message ? '<br><small>' + appRecord.status_message + '</small>' : ''}`));
+      // Details stay in the dashboard logs; visitors only see a generic message
+      return res.status(500).send(renderNotFoundPage(subdomain, 'App konnte nicht gestartet werden (Build-Fehler).'));
     }
 
     // Password Protection / Basic Auth
@@ -113,6 +119,30 @@ app.use(async (req, res, next) => {
   // Otherwise, handle as SnapHost Admin / API / Dashboard
   next();
 });
+
+// Security headers for the dashboard (apps set their own)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
+
+// Dashboard HTML with a content-based asset version (?v=...), so a deploy never serves stale JS/CSS
+const assetVersion = crypto.createHash('sha1')
+  .update(fs.readFileSync(path.join(publicDir, 'app.js')))
+  .update(fs.readFileSync(path.join(publicDir, 'styles.css')))
+  .digest('hex')
+  .slice(0, 10);
+const dashboardHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf-8').replace(/__ASSET_VERSION__/g, assetVersion);
+
+function sendDashboard(res) {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  res.send(dashboardHtml);
+}
+
+app.get(['/', '/index.html'], (req, res) => sendDashboard(res));
 
 // Serve Admin UI static files (with revalidation headers to prevent stale Cloudflare/browser caching)
 app.use(express.static(publicDir, {
@@ -165,13 +195,8 @@ app.get(['/DEPLOY.md', '/deploy.md', '/AI-DEPLOY.md', '/ai-deploy.md'], (req, re
   content = content.replace(/https:\/\/DEINE_SNAPHOST_DOMAIN/g, serverUrl);
   content = content.replace(/DEINE_SNAPHOST_DOMAIN/g, adminHost);
 
-  try {
-    const keys = appDb.listApiKeys();
-    const sampleKey = keys.length > 0 ? keys[0].key : '$DEPLOY_TOKEN';
-    content = content.replace(/DEIN_API_KEY/g, sampleKey);
-  } catch (_) {
-    content = content.replace(/DEIN_API_KEY/g, '$DEPLOY_TOKEN');
-  }
+  // This file is public: never embed a real key, only the environment variable placeholder
+  content = content.replace(/DEIN_API_KEY/g, '$DEPLOY_TOKEN');
 
   res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
   res.setHeader('Content-Disposition', 'inline; filename="DEPLOY.md"');
@@ -210,17 +235,12 @@ app.get('/deploy.sh', (req, res) => {
   res.send(script);
 });
 
-// Serve dashboard on root
-app.get('/', (req, res) => {
-  res.sendFile(path.join(publicDir, 'index.html'));
-});
-
 // 404 fallback for admin
 app.use((req, res) => {
   if (req.path.startsWith('/api/')) {
     return res.status(404).json({ error: 'Endpoint nicht gefunden' });
   }
-  res.sendFile(path.join(publicDir, 'index.html'));
+  sendDashboard(res);
 });
 
 // -------------------------------------------------------------
@@ -254,7 +274,9 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 // Friendly 404 / Expired HTML template
-function renderNotFoundPage(subdomain, message) {
+function renderNotFoundPage(rawSubdomain, rawMessage) {
+  const subdomain = escapeHtml(rawSubdomain);
+  const message = escapeHtml(rawMessage);
   return `<!DOCTYPE html>
 <html lang="de">
 <head>
@@ -330,6 +352,10 @@ server.listen(config.port, config.host, () => {
 │  • Docker Status:     ${(dockerService.isAvailable ? 'Aktiv (Verbunden)' : 'Inaktiv (Nur Statisch)').padEnd(36)} │
 └─────────────────────────────────────────────────────────────┘
   `);
+
+  if (config.adminPasswordIsDefault && !appDb.getSetting('admin_password_hash')) {
+    console.warn('[SnapHost] WARNUNG: Es gilt noch das Standard-Passwort "admin123". Bitte ADMIN_PASSWORD in der .env setzen oder im Dashboard ändern.');
+  }
 
   // Start TTL janitor
   janitor.start();

@@ -122,9 +122,10 @@ WEB2/
 * **Lösung in `src/services/docker.js` & `proxy.js`:**
   1. Beim Erstellen des Containers wird `PortBindings: { [`${port}/tcp`]: [{ HostIp: '127.0.0.1', HostPort: '' }] }` übergeben. Docker weist dem Container einen freien Zufallsport auf `127.0.0.1` zu (z. B. `49153`).
   2. Nach `container.start()` liest SnapHost diesen Port per `container.inspect()` aus.
-  3. SnapHost speichert `internal_host = '127.0.0.1'` und `internal_port = 49153` in der Datenbank.
-  4. `proxy.js` leitet Anfragen direkt an `http://127.0.0.1:49153` weiter.
-  5. **Auto-Recovery:** Sollte eine App noch mit dem alten Containernamen in der DB stehen, liest `proxy.js` den Live-Endpunkt zur Laufzeit per `dockerService.getContainerEndpoint` dynamisch aus Docker aus.
+  3. SnapHost speichert zwei Ports: `container_port` (Port **im** Container, z. B. `3000` aus `deploy.json`) und `internal_port` (von Docker vergebener Host-Port, z. B. `49153`). Rebuild, Rollback und Update starten immer mit `container_port`; `internal_port` wird nie von Hand gesetzt.
+  4. `proxy.js` fragt den Live-Endpunkt per `dockerService.getContainerEndpoint` bei Docker ab (15 s Cache, bei Verbindungsfehler sofort neu). So stimmt das Routing auch, wenn Docker nach einem Neustart einen anderen Host-Port vergibt.
+  5. Das automatisch erzeugte Dockerfile heißt `.snaphost.Dockerfile`, wird bei jedem Build neu geschrieben (geänderte Start-/Build-Befehle wirken sofort) und danach wieder entfernt. Ein eigenes `Dockerfile` der App hat Vorrang.
+  6. Schlägt ein Build fehl, während der alte Container noch läuft, bleibt die App online (`status = running`, Fehler in `status_message`) und der vorherige Code wird wiederhergestellt.
 
 ### E. Normalisierung von App-Typen (`node` -> `docker`)
 * In `deploy.json` schreiben viele KIs `"type": "node"`.

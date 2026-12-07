@@ -65,6 +65,7 @@ const migrations = [
   `ALTER TABLE apps ADD COLUMN build_cmd TEXT`,
   `ALTER TABLE apps ADD COLUMN env_vars TEXT`,
   `ALTER TABLE apps ADD COLUMN last_hit_at TEXT`,
+  `ALTER TABLE apps ADD COLUMN container_port INTEGER`,
   `ALTER TABLE api_keys ADD COLUMN key_hash TEXT`,
   `ALTER TABLE api_keys ADD COLUMN prefix TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)`
@@ -90,6 +91,27 @@ try {
   }
 } catch (_) {}
 
+// Legacy plaintext keys: the hash is enough, never keep the raw token in the database
+try {
+  db.exec(`UPDATE api_keys SET key = 'sh_hash_' || substr(key_hash, 1, 24) WHERE key_hash IS NOT NULL AND key NOT LIKE 'sh_hash_%'`);
+} catch (_) {}
+
+// container_port (port INSIDE the container) used to be stored in internal_port, which was then
+// overwritten with the dynamic host port. Recover it once for existing docker apps.
+try {
+  const legacy = db.prepare(`SELECT id, internal_port FROM apps WHERE type = 'docker' AND container_port IS NULL`).all();
+  for (const a of legacy) {
+    let port = null;
+    try {
+      const dockerfile = fs.readFileSync(path.join(config.appsDir, a.id, 'content', 'Dockerfile'), 'utf-8');
+      const m = dockerfile.match(/^\s*EXPOSE\s+(\d+)/mi);
+      if (m) port = parseInt(m[1], 10);
+    } catch (_) {}
+    if (!port) port = a.internal_port && a.internal_port < 30000 ? a.internal_port : 3000;
+    db.prepare(`UPDATE apps SET container_port = ? WHERE id = ?`).run(port, a.id);
+  }
+} catch (_) {}
+
 // Prepared statements
 const stmts = {
   getAppBySubdomain: db.prepare(`SELECT * FROM apps WHERE subdomain = ?`),
@@ -107,7 +129,7 @@ const stmts = {
       AND status != 'expired'
   `),
   listApiKeys: db.prepare(`SELECT id, name, prefix, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`),
-  getApiKeyByHash: db.prepare(`SELECT * FROM api_keys WHERE key_hash = ? OR key = ?`),
+  getApiKeyByHash: db.prepare(`SELECT * FROM api_keys WHERE key_hash = ?`),
   insertApiKey: db.prepare(`INSERT INTO api_keys (id, name, key, key_hash, prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)`),
   updateApiKeyUsageById: db.prepare(`UPDATE api_keys SET last_used_at = ? WHERE id = ?`),
   deleteApiKey: db.prepare(`DELETE FROM api_keys WHERE id = ?`),
@@ -118,6 +140,31 @@ const stmts = {
   deleteDeployments: db.prepare(`DELETE FROM deployments WHERE app_id = ?`),
   touchApp: db.prepare(`UPDATE apps SET last_hit_at = ? WHERE id = ?`)
 };
+
+// Password hashing: scrypt with per-password salt. Legacy unsalted SHA-256 hashes still verify once.
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordHash(password, stored) {
+  if (!stored) return false;
+  if (stored.startsWith('scrypt$')) {
+    const [, salt, expected] = stored.split('$');
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expected, 'hex');
+    return expectedBuf.length === derived.length && crypto.timingSafeEqual(derived, expectedBuf);
+  }
+  return safeEqual(crypto.createHash('sha256').update(password).digest('hex'), stored);
+}
+
+// Constant-time string comparison
+export function safeEqual(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a ?? '')).digest();
+  const hashB = crypto.createHash('sha256').update(String(b ?? '')).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
 export const appDb = {
   getAppBySubdomain(subdomain) {
@@ -162,6 +209,7 @@ export const appDb = {
       env_vars: typeof data.env_vars === 'object' ? JSON.stringify(data.env_vars) : (data.env_vars || null),
       last_hit_at: data.last_hit_at || null
     });
+    if (data.container_port) this.updateApp(data.id, { container_port: data.container_port });
     return this.getAppById(data.id);
   },
 
@@ -172,7 +220,7 @@ export const appDb = {
     const allowed = [
       'subdomain', 'status', 'title', 'container_id', 'internal_port', 'internal_host',
       'expires_at', 'ttl', 'meta', 'version', 'password', 'status_message', 'spa',
-      'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type'
+      'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type', 'container_port'
     ];
     const fields = [];
     const values = [];
@@ -249,7 +297,7 @@ export const appDb = {
     if (!token) return null;
     const clean = token.trim();
     const hash = hashToken(clean);
-    const found = stmts.getApiKeyByHash.get(hash, clean);
+    const found = stmts.getApiKeyByHash.get(hash);
     if (found) {
       const now = new Date().toISOString();
       stmts.updateApiKeyUsageById.run(now, found.id);
@@ -273,21 +321,32 @@ export const appDb = {
     if (!password || typeof password !== 'string') return false;
     const inputClean = password.trim();
     const customHash = this.getSetting('admin_password_hash');
-    const inputHash = crypto.createHash('sha256').update(inputClean).digest('hex');
     if (customHash) {
-      return customHash === inputHash;
+      const ok = verifyPasswordHash(inputClean, customHash);
+      // Transparently upgrade legacy SHA-256 hashes to scrypt
+      if (ok && !customHash.startsWith('scrypt$')) this.setSetting('admin_password_hash', hashPassword(inputClean));
+      return ok;
     }
     // Default fallback to config.adminPassword
-    return inputClean === config.adminPassword;
+    return safeEqual(inputClean, config.adminPassword);
   },
 
   setAdminPassword(newPassword) {
-    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 4) {
-      throw new Error('Das neue Passwort muss mindestens 4 Zeichen lang sein.');
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 8) {
+      throw new Error('Das neue Passwort muss mindestens 8 Zeichen lang sein.');
     }
-    const hash = crypto.createHash('sha256').update(newPassword.trim()).digest('hex');
-    this.setSetting('admin_password_hash', hash);
+    this.setSetting('admin_password_hash', hashPassword(newPassword.trim()));
+    this.bumpSessionEpoch();
     return true;
+  },
+
+  // Sessions carry this number; raising it logs out every existing session (password change, logout everywhere)
+  getSessionEpoch() {
+    return parseInt(this.getSetting('session_epoch') || '0', 10);
+  },
+
+  bumpSessionEpoch() {
+    this.setSetting('session_epoch', String(this.getSessionEpoch() + 1));
   }
 };
 

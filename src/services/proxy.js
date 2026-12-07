@@ -1,6 +1,7 @@
 import httpProxy from 'http-proxy';
 import { dockerService } from './docker.js';
 import { appDb } from '../db.js';
+import { escapeHtml } from '../utils/html.js';
 
 const proxy = httpProxy.createProxyServer({
   ws: true,
@@ -24,7 +25,7 @@ proxy.on('error', (err, req, res) => {
         <div>
           <h1>⏳ App startet oder antwortet nicht</h1>
           <p>Der Container fährt möglicherweise gerade hoch oder ist auf einen Fehler gestoßen.</p>
-          <p><small>${err.code || err.message}</small></p>
+          <p><small>${escapeHtml(err.code || err.message)}</small></p>
           <p><a href="javascript:location.reload()" style="color:#38bdf8;">Neu laden ↻</a></p>
         </div>
       </body>
@@ -53,37 +54,50 @@ proxy.on('proxyReq', (proxyReq, req) => {
   }
 });
 
+// Docker can assign a new host port when a container restarts (restart policy, manual restart).
+// Resolve the live endpoint from Docker and cache it briefly instead of trusting the stored port.
+const ENDPOINT_TTL_MS = 15000;
+const endpointCache = new Map(); // container_id -> { host, port, at }
+
+async function resolveTarget(app) {
+  const fallback = { host: app.internal_host || '127.0.0.1', port: app.internal_port || app.container_port || 3000 };
+  if (!app.container_id) return fallback;
+
+  const cached = endpointCache.get(app.container_id);
+  if (cached && Date.now() - cached.at < ENDPOINT_TTL_MS) return cached;
+
+  try {
+    const resolved = await dockerService.getContainerEndpoint(app.container_id, app.container_port || 3000);
+    if (resolved) {
+      const entry = { ...resolved, at: Date.now() };
+      endpointCache.set(app.container_id, entry);
+      if (resolved.host !== app.internal_host || resolved.port !== app.internal_port) {
+        appDb.updateApp(app.id, { internal_host: resolved.host, internal_port: resolved.port });
+      }
+      return entry;
+    }
+  } catch (err) {
+    console.warn(`[Proxy] Container-Endpoint für ${app.subdomain} nicht auflösbar:`, err.message);
+  }
+  return fallback;
+}
+
 export const proxyService = {
   /**
    * Forward HTTP request to container
    */
   async proxyHttp(req, res, app) {
-    let targetHost = app.internal_host || '127.0.0.1';
-    let targetPort = app.internal_port || 3000;
-
-    // Dynamically resolve container host/port if unrouted container name or placeholder
-    if ((targetHost.startsWith('snaphost-') || (targetHost === '127.0.0.1' && targetPort === 3000)) && app.container_id) {
-      try {
-        const resolved = await dockerService.getContainerEndpoint(app.container_id, targetPort);
-        if (resolved) {
-          targetHost = resolved.host;
-          targetPort = resolved.port;
-          appDb.updateApp(app.id, { internal_host: targetHost, internal_port: targetPort });
-        }
-      } catch (err) {
-        console.warn(`[Proxy] Konnte Container-Endpoint für ${app.subdomain} nicht dynamisch auflösen:`, err.message);
-      }
-    }
-
-    const target = `http://${targetHost}:${targetPort}`;
-
+    const { host, port } = await resolveTarget(app);
     proxy.web(req, res, {
-      target,
+      target: `http://${host}:${port}`,
       changeOrigin: false,
       headers: {
         'x-forwarded-host': req.headers.host || '',
         'x-forwarded-proto': req.headers['x-forwarded-proto'] || 'http'
       }
+    }, (err) => {
+      endpointCache.delete(app.container_id);
+      proxy.emit('error', err, req, res);
     });
   },
 
@@ -91,25 +105,13 @@ export const proxyService = {
    * Forward WebSocket upgrade connection to container
    */
   async proxyWs(req, socket, head, app) {
-    let targetHost = app.internal_host || '127.0.0.1';
-    let targetPort = app.internal_port || 3000;
-
-    if ((targetHost.startsWith('snaphost-') || (targetHost === '127.0.0.1' && targetPort === 3000)) && app.container_id) {
-      try {
-        const resolved = await dockerService.getContainerEndpoint(app.container_id, targetPort);
-        if (resolved) {
-          targetHost = resolved.host;
-          targetPort = resolved.port;
-          appDb.updateApp(app.id, { internal_host: targetHost, internal_port: targetPort });
-        }
-      } catch (_) {}
-    }
-
-    const target = `http://${targetHost}:${targetPort}`;
-
+    const { host, port } = await resolveTarget(app);
     proxy.ws(req, socket, head, {
-      target,
+      target: `http://${host}:${port}`,
       changeOrigin: false
+    }, () => {
+      endpointCache.delete(app.container_id);
+      socket.destroy();
     });
   }
 };

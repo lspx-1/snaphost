@@ -1,28 +1,78 @@
 import express from 'express';
-import { config } from '../config.js';
 import { appDb } from '../db.js';
-import { generateAdminToken } from '../middleware/auth.js';
+import { generateAdminToken, verifyAdminSession, isCrossOriginMutation } from '../middleware/auth.js';
 
 export const authRouter = express.Router();
 
+// Simple in-memory brute-force protection: 8 failed attempts per IP per 15 minutes
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 8;
+const failedLogins = new Map();
+
+function clientIp(req) {
+  return (req.headers['cf-connecting-ip'] || req.ip || '').toString();
+}
+
+function isLockedOut(ip) {
+  const entry = failedLogins.get(ip);
+  if (!entry) return false;
+  if (Date.now() - entry.first > LOGIN_WINDOW_MS) {
+    failedLogins.delete(ip);
+    return false;
+  }
+  return entry.count >= LOGIN_MAX_FAILURES;
+}
+
+function recordFailure(ip) {
+  const entry = failedLogins.get(ip);
+  if (!entry || Date.now() - entry.first > LOGIN_WINDOW_MS) {
+    failedLogins.set(ip, { count: 1, first: Date.now() });
+  } else {
+    entry.count++;
+  }
+  // Keep the map bounded
+  if (failedLogins.size > 10000) failedLogins.delete(failedLogins.keys().next().value);
+}
+
+function cookieOptions(req) {
+  return {
+    httpOnly: true,
+    secure: req.secure, // true behind HTTPS (trust proxy is set in server.js)
+    sameSite: 'lax',
+    maxAge: 30 * 24 * 60 * 60 * 1000 // 30 days
+  };
+}
+
+// Block credentialed requests from other origins (e.g. a deployed app on a sibling subdomain)
+authRouter.use((req, res, next) => {
+  if (isCrossOriginMutation(req)) {
+    return res.status(403).json({ success: false, error: 'Anfrage von fremder Herkunft blockiert.' });
+  }
+  next();
+});
+
 // Admin Login
 authRouter.post('/login', (req, res) => {
-  const { password } = req.body;
-  if (!password || !appDb.verifyAdminPassword(password)) {
-    return res.status(401).json({
+  const ip = clientIp(req);
+  if (isLockedOut(ip)) {
+    return res.status(429).json({
       success: false,
-      error: 'Ungültiges Administrator-Passwort'
+      error: 'Zu viele Fehlversuche. Bitte in 15 Minuten erneut versuchen.'
     });
   }
 
-  const token = generateAdminToken();
+  const { password } = req.body || {};
+  if (!password || !appDb.verifyAdminPassword(password)) {
+    recordFailure(ip);
+    return res.status(401).json({
+      success: false,
+      error: 'Das Passwort stimmt nicht.'
+    });
+  }
 
-  res.cookie('snaphost_token', token, {
-    httpOnly: true,
-    secure: false, // will work over HTTP & HTTPS behind reverse proxy
-    sameSite: 'lax',
-    maxAge: 30 * 24 * 60 * 60 * 1000 // 30 days
-  });
+  failedLogins.delete(ip);
+  const token = generateAdminToken();
+  res.cookie('snaphost_token', token, cookieOptions(req));
 
   return res.json({
     success: true,
@@ -39,38 +89,32 @@ authRouter.post('/logout', (req, res) => {
 
 // Check Session Status
 authRouter.get('/me', (req, res) => {
-  const token = req.cookies?.snaphost_token;
-  if (!token) {
-    return res.json({ authenticated: false });
-  }
-  try {
-    return res.json({ authenticated: true, role: 'admin' });
-  } catch (_) {
-    return res.json({ authenticated: false });
-  }
+  const session = verifyAdminSession(req);
+  res.json(session ? { authenticated: true, role: 'admin' } : { authenticated: false });
 });
 
-// Admin Change Password
+// Admin Change Password (logs out all other sessions, then issues a fresh cookie)
 authRouter.post('/change-password', (req, res) => {
-  const token = req.cookies?.snaphost_token;
-  if (!token) {
-    return res.status(401).json({ success: false, error: 'Nicht autorisiert' });
+  if (!verifyAdminSession(req)) {
+    return res.status(401).json({ success: false, error: 'Nicht angemeldet.' });
   }
 
-  const { currentPassword, newPassword } = req.body;
+  const ip = clientIp(req);
+  if (isLockedOut(ip)) {
+    return res.status(429).json({ success: false, error: 'Zu viele Fehlversuche. Bitte in 15 Minuten erneut versuchen.' });
+  }
+
+  const { currentPassword, newPassword } = req.body || {};
   if (!currentPassword || !appDb.verifyAdminPassword(currentPassword)) {
-    return res.status(400).json({ success: false, error: 'Das aktuelle Passwort ist nicht korrekt.' });
-  }
-
-  if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 4) {
-    return res.status(400).json({ success: false, error: 'Das neue Passwort muss mindestens 4 Zeichen lang sein.' });
+    recordFailure(ip);
+    return res.status(400).json({ success: false, error: 'Das aktuelle Passwort stimmt nicht.' });
   }
 
   try {
-    appDb.setAdminPassword(newPassword.trim());
-    return res.json({ success: true, message: 'Administrator-Passwort erfolgreich geändert!' });
+    appDb.setAdminPassword(newPassword);
+    res.cookie('snaphost_token', generateAdminToken(), cookieOptions(req));
+    return res.json({ success: true, message: 'Passwort geändert. Andere Geräte wurden abgemeldet.' });
   } catch (err) {
     return res.status(400).json({ success: false, error: err.message });
   }
 });
-

@@ -1,6 +1,5 @@
 /* ==========================================================================
-   SnapHost &mdash; Professional Enterprise Dark Theme
-   Inspired by Vercel, Linear, and Cloudflare Developer Platforms
+   SnapHost Dashboard
    ========================================================================== */
 
 :root {
@@ -16,7 +15,7 @@
 
   --text-primary: #ededef;
   --text-secondary: #9ba1a6;
-  --text-tertiary: #636870;
+  --text-tertiary: #80868e;
 
   --accent-primary: #ffffff;
   --accent-primary-hover: #e4e4e7;
@@ -25,6 +24,9 @@
   --status-active: #10b981;
   --status-warning: #f59e0b;
   --status-danger: #ef4444;
+
+  --primary: var(--accent-primary);
+  --border-color: var(--border-subtle);
 
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -1397,9 +1399,60 @@ input:focus, select:focus {
   flex-direction: column;
 }
 
+/* Mobile: sidebar becomes a drawer opened from the top bar */
+.mobile-menu-btn {
+  display: none;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  z-index: 190;
+}
+
 @media (max-width: 860px) {
+  .mobile-menu-btn {
+    display: inline-flex;
+  }
+
   .sidebar {
-    display: none;
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    height: 100dvh;
+    width: min(280px, 85vw);
+    z-index: 200;
+    overflow-y: auto;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .sidebar.is-open {
+    transform: translateX(0);
+  }
+
+  .navbar {
+    padding: 0 1rem;
+  }
+
+  .domain-indicator {
+    max-width: 60vw;
+    overflow: hidden;
+  }
+}
+
+@media (min-width: 861px) {
+  .sidebar-backdrop {
+    display: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar {
+    transition: none;
   }
 }
 
@@ -2184,4 +2237,45 @@ input:focus, select:focus {
 @media (max-width: 640px) {
   .mcp-key-row { flex-direction: column; align-items: stretch; }
   .mcp-code pre { padding-right: 1rem; padding-top: 2.6rem; }
+}
+
+
+/* --------------------------------------------------------------------------
+   Accessibility & small fixes
+   -------------------------------------------------------------------------- */
+:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #7dd3fc;
+  outline-offset: 0;
+}
+
+/* Failed rebuild while the previous version keeps serving */
+.build-error-box.is-warning {
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.build-error-box.is-warning .build-error-title {
+  color: var(--status-warning);
+}
+
+.settings-env-input {
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  padding: 0.6rem 0.85rem;
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  resize: vertical;
+  min-height: 4.5rem;
+}
+
+.settings-env-input:focus {
+  border-color: var(--border-focus);
 }

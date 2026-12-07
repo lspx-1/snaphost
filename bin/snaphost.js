@@ -380,7 +380,7 @@ async function cmdStatus(args, flags) {
     console.log(`• URL:          ${app.url}`);
     console.log(`• Erstellt am:  ${new Date(app.created_at).toLocaleString()}`);
     console.log(`• Läuft ab:     ${app.expires_at ? new Date(app.expires_at).toLocaleString() : 'Dauerhaft'}`);
-    console.log(`• Passwort:     ${app.password ? 'Aktiv (geschützt)' : 'Öffentlich'}`);
+    console.log(`• Passwort:     ${app.has_password ? 'Aktiv (geschützt)' : 'Öffentlich'}`);
     console.log('───────────────────────────────────────\n');
   } catch (err) {
     console.error(`❌ Fehler beim Abrufen des Status: ${err.message}`);
