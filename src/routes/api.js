@@ -11,6 +11,7 @@ import { sanitizeSubdomain } from '../utils/slug.js';
 import { parseEnvVars } from '../utils/env.js';
 import { getVersion } from '../services/updater.js';
 import AdmZip from 'adm-zip';
+import QRCode from 'qrcode';
 import { DatabaseSync } from 'node:sqlite';
 
 export const apiRouter = express.Router();
@@ -210,6 +211,15 @@ apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, (req, 
     updates.container_port = port;
   }
 
+  // Organisation im Dashboard: Sammlung (freier Name) und Anpinnen
+  if (req.body.collection !== undefined) {
+    const name = String(req.body.collection || '').trim().slice(0, 40);
+    updates.collection = name || null;
+  }
+  if (req.body.pinned !== undefined) {
+    updates.pinned = req.body.pinned === true || req.body.pinned === 'true' || req.body.pinned === 1;
+  }
+
   if (req.body.start !== undefined) updates.start_cmd = req.body.start || null;
   if (req.body.build !== undefined) updates.build_cmd = req.body.build || null;
   if (req.body.env !== undefined) {
@@ -230,6 +240,22 @@ apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, (req, 
     app: updatedObj,
     site: updatedObj
   });
+});
+
+// -------------------------------------------------------------
+// 4a. QR-Code als SVG (lokal erzeugt, kein externer Dienst)
+// -------------------------------------------------------------
+apiRouter.get('/qr', requireAuth, async (req, res) => {
+  const text = String(req.query.text || '');
+  if (!text || text.length > 500) return res.status(400).json({ ok: false, success: false, error: 'Parameter text fehlt oder ist zu lang.' });
+  try {
+    const svg = await QRCode.toString(text, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#111418', light: '#ffffff' } });
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(svg);
+  } catch (err) {
+    res.status(500).json({ ok: false, success: false, error: 'QR-Code konnte nicht erzeugt werden.' });
+  }
 });
 
 // -------------------------------------------------------------

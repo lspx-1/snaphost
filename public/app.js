@@ -27,22 +27,14 @@ const btnDeploySubmit = document.getElementById('btn-deploy-submit');
 const deploySubdomain = document.getElementById('deploy-subdomain');
 const deployTtl = document.getElementById('deploy-ttl');
 const deployType = document.getElementById('deploy-type');
-const sectionDeploy = document.getElementById('section-deploy');
-const btnToggleDeployPanel = document.getElementById('btn-toggle-deploy-panel');
 
 // View Mode Switcher (Table vs Cards) - Default is 'cards'
-let currentViewMode = localStorage.getItem('snaphost_view_mode') || 'cards';
-const settingBtnCards = document.getElementById('setting-btn-cards');
-const settingBtnTable = document.getElementById('setting-btn-table');
-const settingKeepDeployOpen = document.getElementById('setting-keep-deploy-open');
 
 // Deployments Directory & Filters
 const appsList = document.getElementById('apps-list');
 const appsEmpty = document.getElementById('apps-empty');
 const appsSearch = document.getElementById('apps-search');
 const btnRefreshApps = document.getElementById('btn-refresh-apps');
-const appsCountPill = document.getElementById('apps-count-pill');
-const filterBtns = document.querySelectorAll('.filter-group .filter-btn');
 
 // Dedicated Fullpage Detail View Elements
 const fullpageAppDetail = document.getElementById('fullpage-app-detail');
@@ -54,14 +46,10 @@ const btnFullpageClose = document.getElementById('btn-fullpage-close');
 const fullpageTitle = document.getElementById('fullpage-title');
 const fullpageStatusPill = document.getElementById('fullpage-status-pill');
 const fullpageExternalLink = document.getElementById('fullpage-external-link');
-const pageContainer = document.querySelector('.page-container');
+const pageContainer = document.querySelector('.shell-body');
 
 // Top Metrics
 const navRootDomain = document.getElementById('nav-root-domain');
-const statTotalApps = document.getElementById('stat-total-apps');
-const statStaticApps = document.getElementById('stat-static-apps');
-const statDockerApps = document.getElementById('stat-docker-apps');
-const statExpiringApps = document.getElementById('stat-expiring-apps');
 
 // Live Preview Inspector Elements
 const modalPreview = document.getElementById('modal-preview');
@@ -144,17 +132,6 @@ async function copyToClipboard(text, successMsg = 'In Zwischenablage kopiert') {
     showToast(successMsg, 'success');
   } catch (err) {
     showToast('Kopieren fehlgeschlagen', 'error');
-  }
-}
-
-function triggerConfetti() {
-  if (typeof confetti === 'function') {
-    confetti({
-      particleCount: 50,
-      spread: 50,
-      origin: { y: 0.7 },
-      colors: ['#ffffff', '#a1a1aa', '#38bdf8']
-    });
   }
 }
 
@@ -372,42 +349,46 @@ deployForm.addEventListener('submit', async (e) => {
     return;
   }
 
+  const target = deployTargetApp;
   const formData = new FormData();
-  if (deploySubdomain.value.trim()) formData.append('subdomain', deploySubdomain.value.trim());
+  const slug = target ? target.subdomain : deploySubdomain.value.trim();
+  if (slug) formData.append('subdomain', slug);
+  if (target?.title) formData.append('title', target.title);
   formData.append('ttl', deployTtl.value);
   formData.append('type', deployType.value);
   if (activeTab === 'tab-file') formData.append('file', selectedFile);
   else formData.append('html', rawHtml);
+  const collection = deployCollection.value.trim();
 
   btnDeploySubmit.disabled = true;
-  btnDeploySubmit.innerHTML = `<span>Bereitstellung läuft...</span>`;
+  btnDeploySubmit.innerHTML = `<span>${target ? 'Neue Version wird gebaut …' : 'Wird bereitgestellt …'}</span>`;
+  const started = Date.now();
 
   try {
-    const res = await fetch('/api/deploy', {
-      method: 'POST',
-      body: formData
-    });
+    const res = await fetch('/api/deploy', { method: 'POST', body: formData });
     const data = await res.json();
-    if (data.success) {
-      showToast(`Bereitgestellt: ${data.subdomain}`, 'success');
-      triggerConfetti();
-
-      // Reset form
-      selectedFile = null;
-      fileInput.value = '';
-      rawHtmlInput.value = '';
-      deploySubdomain.value = '';
-      deploySubdomain.placeholder = 'z. B. mein-spiel (leer = Standard wie Dateiname)';
-      const hintEl = document.getElementById('deploy-subdomain-hint');
-      if (hintEl) hintEl.textContent = '(leer = Standard aus Dateiname)';
-      fileSelectedName.textContent = 'Unterstützt ZIP-Dateien (Builds, Node.js Server) sowie einzelne .html Dokumente';
-      fileSelectedName.style.color = '';
-      btnDeploySubmit.innerHTML = DEPLOY_BUTTON_HTML;
-      loadApps();
-    } else {
+    if (!data.success) {
       showToast(data.error || 'Bereitstellungsfehler', 'error');
       btnDeploySubmit.disabled = false;
       btnDeploySubmit.innerHTML = DEPLOY_BUTTON_HTML;
+      return;
+    }
+    const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+    const subdomain = data.subdomain || data.app?.subdomain;
+    modalDeploy.classList.add('hidden');
+    resetDeployForm();
+    await loadApps();
+    let app = currentApps.find(a => a.subdomain === subdomain);
+    if (app && collection !== (app.collection || '')) {
+      await patchApp(app, { collection });
+      app = currentApps.find(a => a.subdomain === subdomain) || app;
+    }
+    if (app) {
+      listState.selectedId = app.id;
+      renderApps();
+      showDeploySuccess(app, seconds, !!target);
+    } else {
+      showToast(`Bereitgestellt: ${subdomain}`, 'success');
     }
   } catch (err) {
     showToast('Netzwerkfehler beim Upload', 'error');
@@ -417,322 +398,590 @@ deployForm.addEventListener('submit', async (e) => {
 });
 
 // -------------------------------------------------------------
-// Filter Controls
+// Projektliste (Leitstand): Ansichten, Sammlungen, Suche, Sortierung
 // -------------------------------------------------------------
-filterBtns.forEach(btn => {
-  btn.addEventListener('click', () => {
-    filterBtns.forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    currentFilter = btn.getAttribute('data-filter');
-    renderApps(currentApps);
+const EXPIRING_WINDOW_MS = 48 * 60 * 60 * 1000;
+const COLLECTION_COLORS = ['#FF8A3D', '#6CB6FF', '#3DD68C', '#C792EA', '#F5B83D', '#FF7AA8', '#4FD1C5', '#A3E635'];
+const listState = {
+  view: localStorage.getItem('snaphost_view') || 'all', // all | pinned | expiring | problems | col:<Name>
+  type: 'all',
+  sort: localStorage.getItem('snaphost_sort') || 'updated',
+  selectedId: null
+};
+
+function hashString(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+
+function collectionColor(name) {
+  return COLLECTION_COLORS[hashString(name || '') % COLLECTION_COLORS.length];
+}
+
+function isExpiringSoon(app) {
+  if (!app.expires_at || app.status === 'expired') return false;
+  return new Date(app.expires_at).getTime() - Date.now() < EXPIRING_WINDOW_MS;
+}
+
+function relativeTime(iso) {
+  if (!iso) return '–';
+  const diff = Date.now() - new Date(iso).getTime();
+  const min = Math.round(diff / 60000);
+  if (min < 1) return 'gerade eben';
+  if (min < 60) return `vor ${min} Min.`;
+  const h = Math.round(min / 60);
+  if (h < 24) return `vor ${h} Std.`;
+  const d = Math.round(h / 24);
+  if (d === 1) return 'gestern';
+  if (d < 14) return `vor ${d} Tagen`;
+  if (d < 60) return `vor ${Math.round(d / 7)} Wochen`;
+  return new Date(iso).toLocaleDateString('de-DE');
+}
+
+function expiryText(app) {
+  if (!app.expires_at) return { text: 'dauerhaft', cls: '' };
+  const diff = new Date(app.expires_at).getTime() - Date.now();
+  if (diff <= 0) return { text: 'abgelaufen', cls: 'is-error' };
+  const min = Math.floor(diff / 60000);
+  const h = Math.floor(min / 60);
+  const d = Math.floor(h / 24);
+  const text = d >= 2 ? `in ${d} Tagen` : h >= 1 ? `in ${h} Std.` : `in ${min} Min.`;
+  return { text, cls: diff < EXPIRING_WINDOW_MS ? 'is-warn' : '' };
+}
+
+function appUpdatedAt(app) {
+  return app.updated_at || app.created_at;
+}
+
+function allCollections() {
+  const map = new Map();
+  for (const a of currentApps) {
+    if (a.collection) map.set(a.collection, (map.get(a.collection) || 0) + 1);
+  }
+  return [...map.entries()].sort((x, y) => x[0].localeCompare(y[0], 'de'));
+}
+
+function filteredApps() {
+  const query = (appsSearch.value || '').toLowerCase().trim();
+  let list = currentApps.filter(a => {
+    if (listState.view === 'pinned') return !!a.pinned;
+    if (listState.view === 'expiring') return isExpiringSoon(a);
+    if (listState.view === 'problems') return hasProblem(a);
+    if (listState.view.startsWith('col:')) return a.collection === listState.view.slice(4);
+    return true;
   });
+  if (listState.type !== 'all') list = list.filter(a => a.type === listState.type);
+  if (query) {
+    list = list.filter(a => [a.subdomain, a.title, a.collection].some(v => (v || '').toLowerCase().includes(query)));
+  }
+  const sorters = {
+    name: (x, y) => (x.title || x.subdomain).localeCompare(y.title || y.subdomain, 'de'),
+    expires: (x, y) => (x.expires_at ? new Date(x.expires_at).getTime() : Infinity) - (y.expires_at ? new Date(y.expires_at).getTime() : Infinity),
+    visited: (x, y) => new Date(y.last_hit_at || 0) - new Date(x.last_hit_at || 0),
+    updated: (x, y) => new Date(appUpdatedAt(y) || 0) - new Date(appUpdatedAt(x) || 0)
+  };
+  list.sort(sorters[listState.sort] || sorters.updated);
+  // Angepinnte Projekte stehen in jeder Ansicht oben
+  list.sort((x, y) => (y.pinned ? 1 : 0) - (x.pinned ? 1 : 0));
+  return list;
+}
+
+function viewTitle() {
+  if (listState.view === 'pinned') return 'Angepinnt';
+  if (listState.view === 'expiring') return 'Läuft bald ab';
+  if (listState.view === 'problems') return 'Probleme';
+  if (listState.view.startsWith('col:')) return listState.view.slice(4);
+  return 'Alle Projekte';
+}
+
+function setView(view) {
+  listState.view = view;
+  try { localStorage.setItem('snaphost_view', view); } catch (_) {}
+  renderApps();
+}
+
+// Kleines Vorschaubild: echte Seite stark verkleinert (ohne Skripte), sonst ein Monogramm
+function thumbHtml(app, size = 'row') {
+  const live = app.status === 'running' && !app.has_password;
+  const initials = escapeHtml((app.title || app.subdomain).replace(/[^A-Za-z0-9ÄÖÜäöü]/g, ' ').trim().split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '?');
+  const color = app.collection ? collectionColor(app.collection) : '#6B7380';
+  if (!live) {
+    return `<span class="thumb thumb-${size} thumb-mono" style="--thumb-color:${color}" aria-hidden="true">${initials}</span>`;
+  }
+  return `<span class="thumb thumb-${size}" style="--thumb-color:${color}" aria-hidden="true"><span class="thumb-fallback">${initials}</span><iframe src="${escapeHtml(app.url)}" loading="lazy" sandbox="" tabindex="-1" title=""></iframe></span>`;
+}
+
+function renderCollectionNav() {
+  const nav = document.getElementById('collection-nav');
+  const hint = document.getElementById('collection-empty-hint');
+  const cols = allCollections();
+  nav.innerHTML = cols.map(([name, count]) => `
+    <button type="button" class="sidebar-nav-item ${listState.view === 'col:' + name ? 'active' : ''}" data-view="col:${escapeHtml(name)}">
+      <span class="nav-col"><span class="col-dot" style="background:${collectionColor(name)}"></span>${escapeHtml(name)}</span>
+      <span class="nav-count">${count}</span>
+    </button>`).join('');
+  hint.classList.toggle('hidden', cols.length > 0);
+  const datalist = document.getElementById('collection-options');
+  if (datalist) datalist.innerHTML = cols.map(([name]) => `<option value="${escapeHtml(name)}"></option>`).join('');
+}
+
+function updateMetrics() {
+  const active = currentApps.filter(a => a.status !== 'expired');
+  document.getElementById('count-all').textContent = active.length;
+  document.getElementById('count-pinned').textContent = currentApps.filter(a => a.pinned).length;
+  document.getElementById('count-expiring').textContent = currentApps.filter(isExpiringSoon).length;
+  document.getElementById('count-problems').textContent = currentApps.filter(hasProblem).length;
+  document.querySelectorAll('.nav-count').forEach(el => el.classList.toggle('is-zero', el.textContent === '0'));
+}
+
+function renderApps() {
+  if (listState.view.startsWith('col:') && !allCollections().some(([n]) => 'col:' + n === listState.view)) {
+    listState.view = 'all';
+  }
+  updateMetrics();
+  renderCollectionNav();
+  document.querySelectorAll('#view-nav > .sidebar-nav-item[data-view]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.view === listState.view);
+  });
+
+  const list = filteredApps();
+  document.getElementById('list-title').textContent = viewTitle();
+  const online = list.filter(a => a.status === 'running').length;
+  document.getElementById('list-summary').textContent =
+    `${list.length} ${list.length === 1 ? 'Projekt' : 'Projekte'} · ${online} online`;
+
+  if (list.length === 0) {
+    appsList.innerHTML = '';
+    appsEmpty.classList.remove('hidden');
+    const searching = !!appsSearch.value.trim();
+    document.getElementById('apps-empty-title').textContent = currentApps.length === 0
+      ? 'Noch keine Projekte'
+      : searching ? 'Nichts gefunden' : 'Hier ist gerade nichts';
+    document.getElementById('apps-empty-text').textContent = currentApps.length === 0
+      ? 'Zieh eine ZIP- oder HTML-Datei irgendwohin oder lass eine KI über die CLI deployen.'
+      : searching ? 'Keine Projekte passen zur Suche.' : 'In dieser Ansicht sind keine Projekte.';
+    renderDetail();
+    return;
+  }
+  appsEmpty.classList.add('hidden');
+
+  if (!listState.selectedId || !currentApps.some(a => a.id === listState.selectedId)) {
+    listState.selectedId = window.innerWidth > 1100 ? list[0].id : null;
+  }
+
+  appsList.innerHTML = `
+    <div class="project-row project-head" aria-hidden="true">
+      <span></span><span>Projekt</span><span class="col-collection">Sammlung</span><span>Status</span>
+      <span class="col-version">Vers.</span><span class="col-expiry">Läuft ab</span><span class="col-updated">Geändert</span>
+    </div>
+    ${list.map(app => {
+      const st = statusInfo(app);
+      const problem = hasProblem(app) && app.status !== 'error';
+      const exp = expiryText(app);
+      const selected = app.id === listState.selectedId;
+      return `
+        <button type="button" class="project-row ${selected ? 'is-selected' : ''}" role="option" aria-selected="${selected}" data-id="${escapeHtml(app.id)}">
+          ${thumbHtml(app)}
+          <span class="row-main">
+            <span class="row-title">${escapeHtml(app.title || app.subdomain)}${app.pinned ? '<span class="pin-mark" title="Angepinnt">●</span>' : ''}${app.has_password ? '<span class="lock-mark" title="Passwortgeschützt"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="3" y="11" width="18" height="11" rx="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg></span>' : ''}</span>
+            <span class="row-url">${escapeHtml(app.url.replace(/^https?:\/\//, ''))}</span>
+          </span>
+          <span class="col-collection">${app.collection ? `<span class="col-dot" style="background:${collectionColor(app.collection)}"></span>${escapeHtml(app.collection)}` : '<span class="text-subdued">–</span>'}</span>
+          <span class="row-status status-${st.cls}${problem ? ' has-warning' : ''}"><span class="status-dot ${st.cls}"></span>${problem ? 'Online, Build-Fehler' : st.text}</span>
+          <span class="col-version font-mono">v${app.version || 1}</span>
+          <span class="col-expiry ${exp.cls}">${exp.text}</span>
+          <span class="col-updated">${relativeTime(appUpdatedAt(app))}</span>
+        </button>`;
+    }).join('')}`;
+
+  renderDetail();
+}
+
+appsList.addEventListener('click', (e) => {
+  const row = e.target.closest('.project-row[data-id]');
+  if (!row) return;
+  listState.selectedId = row.dataset.id;
+  appsList.querySelectorAll('.project-row[data-id]').forEach(r => {
+    const on = r === row;
+    r.classList.toggle('is-selected', on);
+    r.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  renderDetail();
+  if (window.innerWidth <= 1100) {
+    document.getElementById('detail-pane').classList.add('is-open');
+    requestAnimationFrame(fitDetailPreview);
+  }
 });
 
-// View Mode (Table vs Cards) Management - Settings Driven
-function setViewMode(mode, showFeedback = false) {
-  currentViewMode = mode;
+appsList.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const rows = [...appsList.querySelectorAll('.project-row[data-id]')];
+  const idx = rows.indexOf(document.activeElement);
+  if (idx === -1) return;
+  e.preventDefault();
+  const next = rows[Math.max(0, Math.min(rows.length - 1, idx + (e.key === 'ArrowDown' ? 1 : -1)))];
+  next.focus();
+  next.click();
+});
+
+document.getElementById('view-nav').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-view]');
+  if (btn) setView(btn.dataset.view);
+});
+
+document.getElementById('filter-type').addEventListener('change', (e) => {
+  listState.type = e.target.value;
+  renderApps();
+});
+
+const sortSelect = document.getElementById('sort-select');
+sortSelect.value = listState.sort;
+sortSelect.addEventListener('change', (e) => {
+  listState.sort = e.target.value;
+  try { localStorage.setItem('snaphost_sort', listState.sort); } catch (_) {}
+  renderApps();
+});
+
+// -------------------------------------------------------------
+// Rechte Seite: Vorschau und Aktionen des gewählten Projekts
+// -------------------------------------------------------------
+let detailDevice = 'desktop';
+let detailRenderedFor = null;
+
+function renderDetail() {
+  const placeholder = document.getElementById('detail-placeholder');
+  const host = document.getElementById('detail-content');
+  const app = currentApps.find(a => a.id === listState.selectedId);
+  if (!app) {
+    placeholder.classList.remove('hidden');
+    host.classList.add('hidden');
+    host.innerHTML = '';
+    detailRenderedFor = null;
+    return;
+  }
+  placeholder.classList.add('hidden');
+  host.classList.remove('hidden');
+
+  // Vorschau-iframe nicht bei jeder Aktualisierung neu laden
+  const previewKey = `${app.id}|${app.version}|${app.status}|${detailDevice}`;
+  const keepPreview = detailRenderedFor === previewKey ? host.querySelector('.detail-preview') : null;
+
+  const st = statusInfo(app);
+  const exp = expiryText(app);
+  const canPreview = app.status === 'running' || app.status === 'building';
+  const typeLabel = app.type === 'docker' ? 'Node / Container' : 'Statische Seite';
+
+  host.innerHTML = `
+    <div class="detail-head">
+      <button type="button" class="nav-icon-btn detail-back" id="btn-detail-back" aria-label="Zurück zur Liste">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"></polyline></svg>
+      </button>
+      <span class="status-pill status-${st.cls}"><span class="status-dot ${st.cls}"></span>${st.text}</span>
+      <span class="detail-meta">${typeLabel} · v${app.version || 1}</span>
+      <div class="segmented-control detail-device" role="group" aria-label="Vorschaugröße">
+        <button type="button" class="segment-btn ${detailDevice === 'desktop' ? 'active' : ''}" data-device="desktop" aria-label="Desktop-Vorschau">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="13" rx="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line></svg>
+        </button>
+        <button type="button" class="segment-btn ${detailDevice === 'mobile' ? 'active' : ''}" data-device="mobile" aria-label="Handy-Vorschau">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="7" y="2" width="10" height="20" rx="2"></rect></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="detail-preview-slot"></div>
+
+    <div class="detail-title-block">
+      <h2>${escapeHtml(app.title || app.subdomain)}</h2>
+      <div class="detail-url">
+        <a href="${escapeHtml(app.url)}" target="_blank" rel="noopener">${escapeHtml(app.url)}</a>
+        <button type="button" class="icon-action-btn" data-act="copy" aria-label="Link kopieren" title="Link kopieren">${ICONS.copy}</button>
+        <button type="button" class="icon-action-btn" data-act="qr" aria-label="QR-Code zeigen" title="QR-Code">${ICONS.qr}</button>
+        <a href="${escapeHtml(app.url)}" target="_blank" rel="noopener" class="icon-action-btn" aria-label="Im neuen Tab öffnen" title="Im neuen Tab öffnen">${ICONS.external}</a>
+      </div>
+      <span class="detail-expiry ${exp.cls}">${app.expires_at ? `Läuft ${exp.text} ab und wird dann gelöscht.` : 'Dauerhaft online.'}${app.has_password ? ' · Passwortgeschützt' : ''}</span>
+    </div>
+
+    ${hasProblem(app) ? `
+      <div class="detail-problem">
+        <strong>${app.status === 'error' ? 'Fehler' : 'Letzter Build fehlgeschlagen'}</strong>
+        <span>${escapeHtml(app.status_message || 'Build- oder Startfehler.')}</span>
+        <button type="button" class="link-btn" data-act="logs">Logs öffnen</button>
+      </div>` : ''}
+
+    <div class="detail-actions">
+      <button type="button" class="btn btn-primary" data-act="upload">Neue Version hochladen</button>
+      <button type="button" class="btn btn-secondary" data-act="${app.expires_at ? 'permanent' : 'pin'}">${app.expires_at ? 'Dauerhaft machen' : (app.pinned ? 'Nicht mehr anpinnen' : 'Anpinnen')}</button>
+      <button type="button" class="btn btn-secondary" data-act="logs">Logs &amp; Daten</button>
+      <button type="button" class="btn btn-secondary" data-act="settings">Einstellungen</button>
+    </div>
+    ${app.expires_at ? `<button type="button" class="link-btn detail-pin-link" data-act="pin">${app.pinned ? 'Nicht mehr anpinnen' : 'Anpinnen'}</button>` : ''}
+
+    <div class="detail-section">
+      <label class="detail-label" for="detail-collection">Sammlung</label>
+      <div class="detail-collection-row">
+        <input type="text" id="detail-collection" list="collection-options" maxlength="40" placeholder="Keine – z. B. Spiele" value="${escapeHtml(app.collection || '')}">
+        <button type="button" class="btn btn-secondary btn-sm" data-act="collection">Speichern</button>
+      </div>
+    </div>
+
+    <div class="detail-section">
+      <div class="detail-label-row"><span class="detail-label">Versionen</span><button type="button" class="link-btn" data-act="versions">alle anzeigen</button></div>
+      <div id="detail-versions" class="detail-versions"><span class="text-subdued">Lade …</span></div>
+    </div>
+  `;
+
+  const slot = host.querySelector('.detail-preview-slot');
+  if (keepPreview) {
+    slot.replaceWith(keepPreview);
+  } else if (canPreview) {
+    slot.outerHTML = `
+      <div class="detail-preview device-${detailDevice}">
+        <div class="detail-preview-frame"><iframe src="${escapeHtml(app.url)}" title="Vorschau von ${escapeHtml(app.title || app.subdomain)}" loading="lazy"></iframe></div>
+        <button type="button" class="detail-preview-expand" data-act="preview" aria-label="Große Vorschau öffnen" title="Große Vorschau">${ICONS.preview}</button>
+      </div>`;
+  } else {
+    slot.outerHTML = `<div class="detail-preview detail-preview-off">${thumbHtml(app, 'large')}<span>${app.status === 'stopped' ? 'Das Projekt ist gestoppt.' : app.status === 'expired' ? 'Das Projekt ist abgelaufen.' : 'Keine Vorschau verfügbar.'}</span></div>`;
+  }
+  detailRenderedFor = previewKey;
+  fitDetailPreview();
+  loadDetailVersions(app);
+}
+
+// Die Vorschau zeigt die Seite in echter Breite (1280 bzw. 390 px) und skaliert sie auf den Platz
+function fitDetailPreview() {
+  const frame = document.querySelector('#detail-content .detail-preview-frame');
+  const iframe = frame?.querySelector('iframe');
+  if (!frame || !iframe || !frame.clientWidth) return;
+  const baseWidth = detailDevice === 'mobile' ? 390 : 1280;
+  iframe.style.transform = `scale(${frame.clientWidth / baseWidth})`;
+}
+window.addEventListener('resize', fitDetailPreview);
+
+async function loadDetailVersions(app) {
+  const el = document.getElementById('detail-versions');
+  if (!el) return;
   try {
-    localStorage.setItem('snaphost_view_mode', mode);
-  } catch (_) {}
-  if (settingBtnCards) settingBtnCards.classList.toggle('active', mode === 'cards');
-  if (settingBtnTable) settingBtnTable.classList.toggle('active', mode === 'table');
-  renderApps(currentApps);
-  if (showFeedback) {
-    showToast(`Standard-Ansicht auf "${mode === 'cards' ? 'Karten' : 'Tabelle'}" gesetzt`, 'info');
+    const res = await fetch(`/api/apps/${encodeURIComponent(app.id)}/deployments`);
+    const data = await res.json();
+    if (listState.selectedId !== app.id) return;
+    const list = (data.deployments || []).slice().sort((a, b) => b.version - a.version).slice(0, 4);
+    if (list.length === 0) {
+      el.innerHTML = `<div class="detail-version is-live"><span class="version-dot"></span><span class="font-mono">v${app.version || 1}</span><span class="detail-version-when">${relativeTime(app.created_at)}</span><span class="detail-version-act">live</span></div>`;
+      return;
+    }
+    el.innerHTML = list.map(v => {
+      const live = v.version === app.version;
+      return `<div class="detail-version ${live ? 'is-live' : ''}">
+        <span class="version-dot"></span>
+        <span class="font-mono">v${v.version}</span>
+        <span class="detail-version-when">${relativeTime(v.created_at)}</span>
+        ${live ? '<span class="detail-version-act">live</span>' : `<button type="button" class="link-btn" data-rollback="${v.version}">Zurück zu dieser</button>`}
+      </div>`;
+    }).join('');
+  } catch (_) {
+    el.innerHTML = '<span class="text-subdued">Versionen konnten nicht geladen werden.</span>';
   }
 }
 
-if (settingBtnCards) settingBtnCards.addEventListener('click', () => setViewMode('cards', true));
-if (settingBtnTable) settingBtnTable.addEventListener('click', () => setViewMode('table', true));
-
-// Initialize active class on switcher
-if (settingBtnCards && settingBtnTable) {
-  settingBtnCards.classList.toggle('active', currentViewMode === 'cards');
-  settingBtnTable.classList.toggle('active', currentViewMode === 'table');
-}
-
-// Collapsible Deploy Panel logic
-let hasAutoCollapsed = false;
-if (settingKeepDeployOpen) {
-  const savedKeepOpen = localStorage.getItem('snaphost_keep_deploy_open');
-  settingKeepDeployOpen.checked = savedKeepOpen !== 'false';
-  settingKeepDeployOpen.addEventListener('change', () => {
-    localStorage.setItem('snaphost_keep_deploy_open', settingKeepDeployOpen.checked ? 'true' : 'false');
-    showToast(settingKeepDeployOpen.checked ? 'Upload-Panel bleibt dauerhaft geöffnet' : 'Upload-Panel klappt bei Deployments automatisch ein', 'info');
-  });
-}
-
-if (btnToggleDeployPanel && sectionDeploy) {
-  btnToggleDeployPanel.addEventListener('click', (e) => {
-    e.stopPropagation();
-    sectionDeploy.classList.toggle('collapsed');
-  });
-  const header = sectionDeploy.querySelector('.panel-header');
-  if (header) {
-    header.addEventListener('click', (e) => {
-      if (sectionDeploy.classList.contains('collapsed') && !e.target.closest('button')) {
-        sectionDeploy.classList.remove('collapsed');
-      }
+async function patchApp(app, body, successMsg) {
+  try {
+    const res = await fetch(`/api/apps/${encodeURIComponent(app.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
     });
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'Speichern fehlgeschlagen');
+    if (successMsg) showToast(successMsg, 'success');
+    await loadApps();
+    return true;
+  } catch (err) {
+    showToast(err.message || 'Netzwerkfehler', 'error');
+    return false;
   }
 }
 
-// -------------------------------------------------------------
-// Deployments Directory Management
-// -------------------------------------------------------------
+document.getElementById('detail-pane').addEventListener('click', (e) => {
+  const app = currentApps.find(a => a.id === listState.selectedId);
+  if (!app) return;
+  if (e.target.closest('#btn-detail-back')) {
+    document.getElementById('detail-pane').classList.remove('is-open');
+    return;
+  }
+  const deviceBtn = e.target.closest('[data-device]');
+  if (deviceBtn) {
+    detailDevice = deviceBtn.dataset.device;
+    renderDetail();
+    return;
+  }
+  const rb = e.target.closest('[data-rollback]');
+  if (rb) {
+    rollbackToVersion(app.id, parseInt(rb.dataset.rollback, 10));
+    return;
+  }
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  if (!act) return;
+  switch (act) {
+    case 'copy': copyToClipboard(app.url, 'Link kopiert'); break;
+    case 'qr': openQrModal(app.url, app.subdomain); break;
+    case 'preview': openLivePreview(app.url, app.subdomain); break;
+    case 'upload': openDeployModal({ app }); break;
+    case 'logs': openAppDetails(app.id, 'logs'); break;
+    case 'settings': openAppDetails(app.id, 'tab-details-settings'); break;
+    case 'versions': openAppDetails(app.id, 'versions'); break;
+    case 'permanent': patchApp(app, { ttl: 'permanent' }, `${app.title || app.subdomain} bleibt jetzt dauerhaft online`); break;
+    case 'pin': patchApp(app, { pinned: !app.pinned }, app.pinned ? 'Nicht mehr angepinnt' : 'Angepinnt'); break;
+    case 'collection': {
+      const value = document.getElementById('detail-collection').value.trim();
+      patchApp(app, { collection: value }, value ? `In Sammlung „${value}“ verschoben` : 'Aus der Sammlung entfernt');
+      break;
+    }
+  }
+});
+
+document.getElementById('detail-pane').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.id === 'detail-collection') {
+    e.preventDefault();
+    document.querySelector('#detail-pane [data-act="collection"]')?.click();
+  }
+});
+
+appsSearch.addEventListener('input', () => renderApps());
+btnRefreshApps.addEventListener('click', loadApps);
+
 async function loadApps() {
   try {
     const res = await fetch('/api/apps');
+    if (res.status === 401) return showLoginView();
     const data = await res.json();
     if (data.success) {
       currentApps = data.apps;
-      renderApps(currentApps);
-      updateMetrics(currentApps);
-
-      const keepOpen = localStorage.getItem('snaphost_keep_deploy_open') !== 'false';
-      if (!keepOpen && !hasAutoCollapsed && currentApps.length > 0 && sectionDeploy) {
-        sectionDeploy.classList.add('collapsed');
-        hasAutoCollapsed = true;
-      }
+      renderApps();
     }
   } catch (err) {
-    console.error('Fehler beim Abrufen der Bereitstellungen', err);
-    showToast('Bereitstellungen konnten nicht geladen werden', 'error');
+    console.error('Fehler beim Abrufen der Projekte', err);
+    showToast('Projekte konnten nicht geladen werden', 'error');
   }
 }
 
-function updateMetrics(apps) {
-  const activeApps = apps.filter(a => a.status !== 'expired');
-  statTotalApps.textContent = activeApps.length;
-  statStaticApps.textContent = activeApps.filter(a => a.type === 'static').length;
-  statDockerApps.textContent = activeApps.filter(a => a.type === 'docker').length;
-
-  const now = Date.now();
-  const next24h = now + 24 * 60 * 60 * 1000;
-  const expiringSoon = activeApps.filter(a => a.expires_at && new Date(a.expires_at).getTime() < next24h).length;
-  statExpiringApps.textContent = expiringSoon;
-  appsCountPill.textContent = activeApps.length.toString();
-}
-
-function renderApps(apps) {
-  const query = (appsSearch.value || '').toLowerCase().trim();
-  const now = Date.now();
-  const next24h = now + 24 * 60 * 60 * 1000;
-
-  // Filter category
-  let filtered = apps.filter(a => {
-    if (currentFilter === 'static') return a.type === 'static';
-    if (currentFilter === 'docker') return a.type === 'docker';
-    if (currentFilter === 'expiring') return a.expires_at && new Date(a.expires_at).getTime() < next24h && a.status !== 'expired';
-    if (currentFilter === 'error') return a.status === 'error' || a.status === 'stopped';
-    return true;
-  });
-
-  // Search filter
-  if (query) {
-    filtered = filtered.filter(a => a.subdomain.toLowerCase().includes(query) || a.title?.toLowerCase().includes(query));
-  }
-
-  if (filtered.length === 0) {
-    appsList.innerHTML = '';
-    appsList.className = 'deployments-grid';
-    appsEmpty.classList.remove('hidden');
-    return;
-  }
-
-  appsEmpty.classList.add('hidden');
-
-  // Mobile fallback: cards if viewport width < 768px
-  const effectiveMode = window.innerWidth < 768 ? 'cards' : currentViewMode;
-
-  if (effectiveMode === 'table') {
-    appsList.className = 'deployments-table-wrapper';
-    const rows = filtered.map(app => {
-      const timeInfo = formatRemainingTime(app.expires_at);
-      const isError = hasProblem(app);
-      const { text: statusText, cls: statusClass } = statusInfo(app);
-
-      const lastActive = app.last_hit_at 
-        ? new Date(app.last_hit_at).toLocaleString('de-DE') 
-        : (app.created_at ? new Date(app.created_at).toLocaleDateString('de-DE') : '--');
-
-      return `
-        <tr data-id="${app.id}" class="deployment-table-row">
-          <td>
-            <span class="status-badge ${statusClass}" style="font-size:0.72rem;padding:0.15rem 0.5rem;display:inline-flex;align-items:center;gap:0.35rem;">
-              <span class="status-dot ${statusClass}"></span>
-              <span>${statusText}</span>
-            </span>
-          </td>
-          <td>
-            <div class="table-cell-title">
-              <div style="display:flex;align-items:center;gap:0.4rem;min-width:0;">
-                <span class="table-title-link" onclick="openAppDetails('${app.id}')">${escapeHtml(app.title || app.subdomain)}</span>
-                ${app.has_password ? `
-                  <span class="badge-lock" title="Passwortgeschützt – Klicken zum Bearbeiten" style="cursor:pointer;" onclick="event.stopPropagation(); openAppDetails('${app.id}', 'tab-details-settings')">
-                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
-                    <span>Geschützt</span>
-                  </span>
-                ` : ''}
-                ${isError ? `<span style="color:#f87171;font-size:0.7rem;font-weight:600;">(Fehler)</span>` : ''}
-              </div>
-              <a href="${app.url}" target="_blank" rel="noopener" class="table-url-sub" onclick="event.stopPropagation()">${app.url}</a>
-            </div>
-          </td>
-          <td>
-            <span class="type-pill ${app.type}">${app.type === 'static' ? 'Static' : 'Container'}</span>
-          </td>
-          <td>
-            <span class="badge-tag font-mono">v${app.version || 1}</span>
-          </td>
-          <td>
-            <span class="ttl-indicator ${timeInfo.isPermanent ? 'permanent' : timeInfo.isUrgent ? 'urgent' : ''}">
-              ${ICONS.clock} <span>${timeInfo.text}</span>
-            </span>
-          </td>
-          <td>
-            <span style="font-size:0.75rem;color:var(--text-secondary);">${lastActive}</span>
-          </td>
-          <td>
-            <div class="table-actions" onclick="event.stopPropagation()">
-              <button class="btn btn-secondary btn-xs" onclick="openAppDetails('${app.id}')" title="Verwalten, Versionen, Logs">Verwalten</button>
-              <button class="icon-action-btn" onclick="openLivePreview('${app.url}', '${app.subdomain}')" title="Live Vorschau">${ICONS.preview}</button>
-              <button class="icon-action-btn" onclick="openQrModal('${app.url}', '${app.subdomain}')" title="QR-Code">${ICONS.qr}</button>
-              <a href="${app.url}" target="_blank" rel="noopener" class="icon-action-btn" title="Im Tab öffnen">${ICONS.external}</a>
-              <button class="icon-action-btn" style="color:#ef4444;" onclick="deleteApp('${app.id}', '${app.subdomain}')" title="Löschen">${ICONS.trash}</button>
-            </div>
-          </td>
-        </tr>
-      `;
-    }).join('');
-
-    appsList.innerHTML = `
-      <table class="deployments-table">
-        <thead>
-          <tr>
-            <th style="width:115px;">Status</th>
-            <th>Name / Subdomain</th>
-            <th style="width:110px;">Typ</th>
-            <th style="width:75px;">Version</th>
-            <th style="width:165px;">Restlaufzeit</th>
-            <th style="width:145px;">Zuletzt aktiv</th>
-            <th style="width:170px;text-align:right;">Aktionen</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${rows}
-        </tbody>
-      </table>
-    `;
-
-    appsList.querySelectorAll('.deployment-table-row').forEach(row => {
-      row.addEventListener('click', (e) => {
-        if (e.target.closest('a') || e.target.closest('button')) return;
-        const id = row.getAttribute('data-id');
-        if (id) openAppDetails(id);
-      });
-    });
-  } else {
-    // Cards Mode
-    appsList.className = 'deployments-grid';
-    appsList.innerHTML = filtered.map(app => {
-      const timeInfo = formatRemainingTime(app.expires_at);
-      const isError = hasProblem(app);
-      const { text: statusText, cls: statusClass } = statusInfo(app);
-
-      return `
-        <div class="deployment-card" data-id="${app.id}">
-          <div class="card-top-row">
-            <div class="status-badge-inline">
-              <span class="status-dot ${statusClass}"></span>
-              <span style="font-weight:600;">${escapeHtml(app.title || app.subdomain)}</span>
-              ${app.has_password ? `
-                <span class="badge-lock" title="Passwortgeschützt – Klicken zum Bearbeiten" style="cursor:pointer;" onclick="event.stopPropagation(); openAppDetails('${app.id}', 'tab-details-settings')">
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
-                  <span>Geschützt</span>
-                </span>
-              ` : ''}
-            </div>
-            <div style="display:flex;align-items:center;gap:0.4rem;">
-              <span class="badge-tag font-mono" style="font-size:0.68rem;">v${app.version || 1}</span>
-              <span class="type-pill ${app.type}">${app.type === 'static' ? 'Static' : 'Container'}</span>
-            </div>
-          </div>
-
-          <div class="url-display-box">
-            <a href="${app.url}" target="_blank" rel="noopener" class="url-link font-mono" style="font-size:0.8rem;">${app.url}</a>
-            <div class="url-actions">
-              <button class="icon-action-btn" onclick="copyToClipboard('${app.url}')" title="URL kopieren">
-                ${ICONS.copy}
-              </button>
-              <a href="${app.url}" target="_blank" rel="noopener" class="icon-action-btn" title="In neuem Tab öffnen">
-                ${ICONS.external}
-              </a>
-            </div>
-          </div>
-
-          ${isError ? `
-            <div class="card-build-error">
-              <div style="display:flex;align-items:center;gap:0.35rem;min-width:0;">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex:none;"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-                <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(app.status_message || 'Build- oder Startfehler aufgetreten')}</span>
-              </div>
-              <button type="button" onclick="openAppDetails('${app.id}', 'overview')">Details &amp; Logs &rarr;</button>
-            </div>
-          ` : ''}
-
-          <div class="card-metadata">
-            <span class="ttl-indicator ${timeInfo.isPermanent ? 'permanent' : timeInfo.isUrgent ? 'urgent' : ''}">
-              ${ICONS.clock} <span>${timeInfo.text}</span>
-            </span>
-            <span class="status-badge ${statusClass}" style="font-size:0.72rem;padding:0.1rem 0.45rem;">${statusText}</span>
-          </div>
-
-          <div class="card-actions-row">
-            <div class="actions-cluster">
-              <button class="btn btn-secondary btn-sm" onclick="openAppDetails('${app.id}')" title="Verwalten, Versionen, Logs &amp; Einstellungen">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
-                <span>Verwalten</span>
-              </button>
-              <button class="btn btn-secondary btn-sm btn-icon-only" onclick="openLivePreview('${app.url}', '${app.subdomain}')" title="Vorschau im Browser">
-                ${ICONS.preview}
-              </button>
-              <button class="btn btn-secondary btn-sm btn-icon-only" onclick="openQrModal('${app.url}', '${app.subdomain}')" title="Mobiles Scannen via QR">
-                ${ICONS.qr}
-              </button>
-            </div>
-            <button class="btn btn-ghost btn-sm btn-danger btn-icon-only" onclick="deleteApp('${app.id}', '${app.subdomain}')" title="Deployment löschen">
-              ${ICONS.trash}
-            </button>
-          </div>
-        </div>
-      `;
-    }).join('');
-  }
-}
-
-appsSearch.addEventListener('input', () => renderApps(currentApps));
-btnRefreshApps.addEventListener('click', loadApps);
-
-// Interval tick for TTL countdowns every 10s
+// Ablaufzeiten in der Liste regelmäßig auffrischen
 setInterval(() => {
-  if (currentApps.length > 0) {
-    document.querySelectorAll('.deployment-card, .deployment-table-row').forEach(card => {
-      const id = card.getAttribute('data-id');
-      const app = currentApps.find(a => a.id === id);
-      if (app) {
-        const timeInfo = formatRemainingTime(app.expires_at);
-        const indicator = card.querySelector('.ttl-indicator');
-        if (indicator) {
-          indicator.innerHTML = `${ICONS.clock} <span>${timeInfo.text}</span>`;
-          if (timeInfo.isPermanent) indicator.className = 'ttl-indicator permanent';
-          else if (timeInfo.isUrgent) indicator.className = 'ttl-indicator urgent';
-          else indicator.className = 'ttl-indicator';
-        }
-      }
-    });
+  appsList.querySelectorAll('.project-row[data-id]').forEach(row => {
+    const app = currentApps.find(a => a.id === row.dataset.id);
+    const cell = row.querySelector('.col-expiry');
+    if (app && cell) {
+      const exp = expiryText(app);
+      cell.textContent = exp.text;
+      cell.className = `col-expiry ${exp.cls}`;
+    }
+  });
+}, 30000);
+
+// Im Hintergrund aktuell halten (z. B. wenn eine KI per CLI deployt)
+setInterval(() => {
+  if (!document.hidden && !appView.classList.contains('hidden')) loadApps();
+}, 20000);
+
+// -------------------------------------------------------------
+// Upload-Fenster: neues Projekt oder neue Version
+// -------------------------------------------------------------
+const modalDeploy = document.getElementById('modal-deploy');
+const deployCollection = document.getElementById('deploy-collection');
+let deployTargetApp = null;
+
+function resetDeployForm() {
+  selectedFile = null;
+  fileInput.value = '';
+  rawHtmlInput.value = '';
+  deploySubdomain.value = '';
+  deploySubdomain.disabled = false;
+  deployCollection.value = '';
+  fileSelectedName.textContent = 'ZIP-Archive (Builds, Node.js-Server) oder einzelne .html-Dateien';
+  fileSelectedName.style.color = '';
+  btnDeploySubmit.innerHTML = DEPLOY_BUTTON_HTML;
+  btnDeploySubmit.disabled = true;
+}
+
+window.openDeployModal = function({ app = null, file = null } = {}) {
+  resetDeployForm();
+  deployTargetApp = app;
+  const hint = document.getElementById('deploy-update-hint');
+  document.getElementById('deploy-modal-title').textContent = app ? `Neue Version: ${app.title || app.subdomain}` : 'Neues Projekt';
+  if (app) {
+    deploySubdomain.value = app.subdomain;
+    deploySubdomain.disabled = true;
+    deployCollection.value = app.collection || '';
+    deployTtl.value = app.expires_at ? ([...deployTtl.options].some(o => o.value === app.ttl) ? app.ttl : '24h') : 'permanent';
+    deployType.value = app.type === 'docker' ? 'docker' : 'static';
+    hint.textContent = `Ersetzt den Inhalt von ${app.subdomain}. Die aktuelle Version v${app.version || 1} bleibt zum Zurückholen erhalten.`;
+    hint.style.display = '';
+  } else {
+    hint.style.display = 'none';
+    deployTtl.value = '24h';
+    deployType.value = 'auto';
+    if (listState.view.startsWith('col:')) deployCollection.value = listState.view.slice(4);
   }
-}, 10000);
+  switchTab('tab-file');
+  modalDeploy.classList.remove('hidden');
+  if (file) handleFileSelect(file);
+};
+
+document.getElementById('btn-new-deploy').addEventListener('click', () => openDeployModal());
+document.getElementById('btn-empty-deploy').addEventListener('click', () => openDeployModal());
+
+// Datei irgendwo ins Fenster ziehen
+const globalDrop = document.getElementById('global-drop-overlay');
+let dragDepth = 0;
+function isFileDrag(e) {
+  return [...(e.dataTransfer?.types || [])].includes('Files');
+}
+window.addEventListener('dragenter', (e) => {
+  if (!isFileDrag(e) || appView.classList.contains('hidden') || !modalDeploy.classList.contains('hidden')) return;
+  dragDepth++;
+  globalDrop.classList.remove('hidden');
+});
+window.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) globalDrop.classList.add('hidden');
+});
+window.addEventListener('dragover', (e) => {
+  if (isFileDrag(e)) e.preventDefault();
+});
+window.addEventListener('drop', (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  globalDrop.classList.add('hidden');
+  if (!modalDeploy.classList.contains('hidden') || appView.classList.contains('hidden')) return;
+  const file = e.dataTransfer.files[0];
+  if (file) openDeployModal({ file });
+});
+
+// Erfolgsfenster nach dem Hochladen
+function showDeploySuccess(app, seconds, isUpdate) {
+  const url = app.url;
+  document.getElementById('success-title').textContent = `${app.title || app.subdomain} ist live.`;
+  document.getElementById('success-status-text').textContent = `Online nach ${seconds} ${seconds === 1 ? 'Sekunde' : 'Sekunden'}${isUpdate ? ` · Version ${app.version}` : ''}`;
+  const link = document.getElementById('success-link');
+  link.href = url;
+  link.textContent = url;
+  document.getElementById('success-open').href = url;
+  document.getElementById('success-qr').src = `/api/qr?text=${encodeURIComponent(url)}`;
+  const exp = expiryText(app);
+  document.getElementById('success-meta').textContent = app.expires_at
+    ? `Läuft ${exp.text} ab. Unter „Dauerhaft machen“ bleibt es online.`
+    : 'Dauerhaft online.';
+  document.getElementById('btn-success-copy').onclick = () => copyToClipboard(url, 'Link kopiert');
+  document.getElementById('btn-success-details').onclick = () => {
+    document.getElementById('modal-deploy-success').classList.add('hidden');
+    listState.selectedId = app.id;
+    if (listState.view !== 'all' && !filteredApps().some(a => a.id === app.id)) setView('all');
+    else renderApps();
+    if (window.innerWidth <= 1100) document.getElementById('detail-pane').classList.add('is-open');
+  };
+  document.getElementById('modal-deploy-success').classList.remove('hidden');
+}
 
 // -------------------------------------------------------------
 // Live Inspector Preview Modal
@@ -773,7 +1022,7 @@ window.openQrModal = function(url, subdomain) {
   qrUrlText.textContent = url;
   // High contrast clean QR code for phone cameras
   const encoded = encodeURIComponent(url);
-  qrImage.src = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encoded}`;
+  qrImage.src = `/api/qr?text=${encoded}`;
 
   btnQrCopy.onclick = () => copyToClipboard(url, 'Link kopiert');
   modalQrcode.classList.remove('hidden');
@@ -1853,25 +2102,6 @@ sidebarEl?.addEventListener('click', (e) => {
 });
 
 // Sidebar Navigation Items
-document.getElementById('nav-item-apps')?.addEventListener('click', (e) => {
-  e.preventDefault();
-  if (isFullpageActive) closeFullpageApp();
-  document.querySelectorAll('.sidebar-nav-item').forEach(el => el.classList.remove('active'));
-  document.getElementById('nav-item-apps').classList.add('active');
-  document.querySelector('.deployments-section')?.scrollIntoView({ behavior: 'smooth' });
-});
-
-document.getElementById('nav-item-deploy')?.addEventListener('click', (e) => {
-  e.preventDefault();
-  if (isFullpageActive) closeFullpageApp();
-  document.querySelectorAll('.sidebar-nav-item').forEach(el => el.classList.remove('active'));
-  document.getElementById('nav-item-deploy').classList.add('active');
-  if (sectionDeploy) sectionDeploy.classList.remove('collapsed');
-  switchTab('tab-file');
-  sectionDeploy?.scrollIntoView({ behavior: 'smooth' });
-  document.getElementById('file-input')?.click();
-});
-
 document.getElementById('nav-item-keys')?.addEventListener('click', () => {
   loadApiKeys();
   document.getElementById('modal-api-keys').classList.remove('hidden');
@@ -2088,6 +2318,11 @@ window.submitPasswordChange = async function() {
   }
 };
 
+document.getElementById('btn-settings-password')?.addEventListener('click', () => {
+  document.getElementById('modal-dashboard-settings')?.classList.add('hidden');
+  openChangePasswordModal();
+});
+
 document.getElementById('btn-sidebar-password')?.addEventListener('click', () => {
   openChangePasswordModal();
 });
@@ -2115,6 +2350,11 @@ document.addEventListener('keydown', (e) => {
     }
     const open = [...document.querySelectorAll('.modal-overlay:not(.hidden)')];
     const top = open[open.length - 1];
+    const detailPane = document.getElementById('detail-pane');
+    if (!top && detailPane?.classList.contains('is-open')) {
+      detailPane.classList.remove('is-open');
+      return;
+    }
     if (top) {
       top.classList.add('hidden');
       if (top.id === 'modal-preview') previewIframe.src = 'about:blank';

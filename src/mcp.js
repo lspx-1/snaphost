@@ -220,7 +220,7 @@ function buildTools(local) {
     {
       name: 'update_app',
       title: 'App-Einstellungen ändern',
-      description: 'Ändert Einstellungen ohne neuen Upload: Subdomain umbenennen, Laufzeit (ttl), Titel, Passwort ("" entfernt den Schutz), SPA-Modus.',
+      description: 'Ändert Einstellungen ohne neuen Upload: Subdomain umbenennen, Laufzeit (ttl), Titel, Passwort ("" entfernt den Schutz), SPA-Modus, Sammlung (Ordner im Dashboard, "" entfernt sie) und Anpinnen.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -229,7 +229,9 @@ function buildTools(local) {
           ttl: { type: 'string', description: '1h, 6h, 24h, 7d, 30d oder permanent (ab jetzt gerechnet).' },
           title: { type: 'string' },
           password: { type: 'string' },
-          spa: { type: 'boolean' }
+          spa: { type: 'boolean' },
+          collection: { type: 'string', description: 'Sammlung im Dashboard, z. B. "Spiele". "" entfernt die Zuordnung.' },
+          pinned: { type: 'boolean', description: 'Im Dashboard oben anpinnen.' }
         },
         required: ['app']
       },

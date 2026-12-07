@@ -66,6 +66,8 @@ const migrations = [
   `ALTER TABLE apps ADD COLUMN env_vars TEXT`,
   `ALTER TABLE apps ADD COLUMN last_hit_at TEXT`,
   `ALTER TABLE apps ADD COLUMN container_port INTEGER`,
+  `ALTER TABLE apps ADD COLUMN collection TEXT`,
+  `ALTER TABLE apps ADD COLUMN pinned INTEGER DEFAULT 0`,
   `ALTER TABLE api_keys ADD COLUMN key_hash TEXT`,
   `ALTER TABLE api_keys ADD COLUMN prefix TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)`
@@ -220,7 +222,8 @@ export const appDb = {
     const allowed = [
       'subdomain', 'status', 'title', 'container_id', 'internal_port', 'internal_host',
       'expires_at', 'ttl', 'meta', 'version', 'password', 'status_message', 'spa',
-      'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type', 'container_port'
+      'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type', 'container_port',
+      'collection', 'pinned'
     ];
     const fields = [];
     const values = [];
@@ -232,7 +235,7 @@ export const appDb = {
         if (key === 'subdomain') val = val.toLowerCase();
         if (key === 'meta' && typeof val === 'object') val = JSON.stringify(val);
         if (key === 'env_vars' && typeof val === 'object') val = JSON.stringify(val);
-        if (key === 'spa') val = val ? 1 : 0;
+        if (key === 'spa' || key === 'pinned') val = val ? 1 : 0;
         values.push(val);
       }
     }
