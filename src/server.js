@@ -16,6 +16,7 @@ import { authRouter } from './routes/auth.js';
 import { apiRouter } from './routes/api.js';
 import { requireAuth } from './middleware/auth.js';
 import { createHttpHandler } from './mcp.js';
+import { escapeHtml } from './utils/html.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +24,10 @@ const rootDir = path.resolve(__dirname, '..');
 const publicDir = path.join(rootDir, 'public');
 
 const app = express();
+
+// Behind NPM / Cloudflare: trust the proxy so req.secure (Secure cookie) and req.ip are correct
+app.set('trust proxy', config.trustProxy);
+app.disable('x-powered-by');
 
 // Standard middlewares (headers only, do not consume body stream before proxying)
 app.use(cookieParser());
@@ -92,7 +97,7 @@ app.use(async (req, res, next) => {
     }
 
     if (appRecord.status === 'error') {
-      return res.status(500).send(renderNotFoundPage(subdomain, `App konnte nicht gestartet werden (Build-Fehler). ${appRecord.status_message ? '<br><small>' + appRecord.status_message + '</small>' : ''}`));
+      return res.status(500).send(renderNotFoundPage(subdomain, `App konnte nicht gestartet werden (Build-Fehler). ${appRecord.status_message ? '<br><small>' + escapeHtml(appRecord.status_message) + '</small>' : ''}`));
     }
 
     // Password Protection / Basic Auth
@@ -111,6 +116,14 @@ app.use(async (req, res, next) => {
   }
 
   // Otherwise, handle as SnapHost Admin / API / Dashboard
+  next();
+});
+
+// Security headers for the dashboard (apps set their own)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
   next();
 });
 
@@ -254,7 +267,8 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 // Friendly 404 / Expired HTML template
-function renderNotFoundPage(subdomain, message) {
+function renderNotFoundPage(rawSubdomain, message) {
+  const subdomain = escapeHtml(rawSubdomain);
   return `<!DOCTYPE html>
 <html lang="de">
 <head>

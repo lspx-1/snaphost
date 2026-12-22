@@ -119,6 +119,31 @@ const stmts = {
   touchApp: db.prepare(`UPDATE apps SET last_hit_at = ? WHERE id = ?`)
 };
 
+// Password hashing: scrypt with per-password salt. Legacy unsalted SHA-256 hashes still verify once.
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPasswordHash(password, stored) {
+  if (!stored) return false;
+  if (stored.startsWith('scrypt$')) {
+    const [, salt, expected] = stored.split('$');
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expected, 'hex');
+    return expectedBuf.length === derived.length && crypto.timingSafeEqual(derived, expectedBuf);
+  }
+  return safeEqual(crypto.createHash('sha256').update(password).digest('hex'), stored);
+}
+
+// Constant-time string comparison
+export function safeEqual(a, b) {
+  const hashA = crypto.createHash('sha256').update(String(a ?? '')).digest();
+  const hashB = crypto.createHash('sha256').update(String(b ?? '')).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
 export const appDb = {
   getAppBySubdomain(subdomain) {
     if (!subdomain) return null;
@@ -273,21 +298,32 @@ export const appDb = {
     if (!password || typeof password !== 'string') return false;
     const inputClean = password.trim();
     const customHash = this.getSetting('admin_password_hash');
-    const inputHash = crypto.createHash('sha256').update(inputClean).digest('hex');
     if (customHash) {
-      return customHash === inputHash;
+      const ok = verifyPasswordHash(inputClean, customHash);
+      // Transparently upgrade legacy SHA-256 hashes to scrypt
+      if (ok && !customHash.startsWith('scrypt$')) this.setSetting('admin_password_hash', hashPassword(inputClean));
+      return ok;
     }
     // Default fallback to config.adminPassword
-    return inputClean === config.adminPassword;
+    return safeEqual(inputClean, config.adminPassword);
   },
 
   setAdminPassword(newPassword) {
-    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 4) {
-      throw new Error('Das neue Passwort muss mindestens 4 Zeichen lang sein.');
+    if (!newPassword || typeof newPassword !== 'string' || newPassword.trim().length < 8) {
+      throw new Error('Das neue Passwort muss mindestens 8 Zeichen lang sein.');
     }
-    const hash = crypto.createHash('sha256').update(newPassword.trim()).digest('hex');
-    this.setSetting('admin_password_hash', hash);
+    this.setSetting('admin_password_hash', hashPassword(newPassword.trim()));
+    this.bumpSessionEpoch();
     return true;
+  },
+
+  // Sessions carry this number; raising it logs out every existing session (password change, logout everywhere)
+  getSessionEpoch() {
+    return parseInt(this.getSetting('session_epoch') || '0', 10);
+  },
+
+  bumpSessionEpoch() {
+    this.setSetting('session_epoch', String(this.getSessionEpoch() + 1));
   }
 };
 

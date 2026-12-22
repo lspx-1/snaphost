@@ -22,6 +22,9 @@ export const config = {
   adminPassword: process.env.ADMIN_PASSWORD || 'admin123',
   jwtSecret: process.env.JWT_SECRET || 'snaphost-super-secret-key-change-me-in-production',
 
+  // Hinter einem Reverse-Proxy (NPM/Cloudflare): Anzahl vertrauenswürdiger Proxy-Hops für req.ip / req.secure
+  trustProxy: parseInt(process.env.TRUST_PROXY || '1', 10),
+
   // Storage
   dataDir: path.resolve(process.env.DATA_DIR || path.join(rootDir, 'data')),
   appsDir: path.resolve(process.env.DATA_DIR ? path.join(process.env.DATA_DIR, 'apps') : path.join(rootDir, 'data', 'apps')),

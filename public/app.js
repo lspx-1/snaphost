@@ -2336,8 +2336,8 @@ window.submitPasswordChange = async function() {
     currentInput?.focus();
     return;
   }
-  if (!newPassword || newPassword.trim().length < 4) {
-    showError('Neues Passwort muss mindestens 4 Zeichen lang sein');
+  if (!newPassword || newPassword.trim().length < 8) {
+    showError('Neues Passwort muss mindestens 8 Zeichen lang sein');
     newInput?.focus();
     return;
   }
