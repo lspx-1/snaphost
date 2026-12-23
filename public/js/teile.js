@@ -66,12 +66,14 @@ export const setzUhr = now => { const t = zeit(now); if (t) versatz = t - Date.n
 export const jetzt = () => Date.now() + versatz;
 export const zeit = t => !t ? 0 : typeof t === 'number' ? t : Date.parse(t) || 0;
 
-export const kurz = a => (a.title || a.subdomain || '').replace(/\.(zip|html?)$/i, '').replace(/\s*\([^)]*\)\s*$/, '').trim() || a.subdomain || 'Ohne Namen';
+export const kurz = a => (a.title || a.subdomain || '').replace(/\.(zip|html?)$/i, '').replace(/\s*\((?!Test\))[^)]*\)\s*$/, '').trim() || a.subdomain || 'Ohne Namen';
 export const host = a => (a.url || a.subdomain || '').replace(/^https?:\/\//, '').replace(/\/$/, '');
 export const abgelaufen = a => a.status === 'expired';
 /** Wirklicher Zustand: ein Container kann stehen, obwohl die App laufen soll. */
 export const lage = a => a.status === 'running' && ['stopped', 'exited', 'dead'].includes(a.liveStatus) ? 'stopped' : a.status;
 export const online = a => lage(a) === 'running';
+// Sollte laufen, tut es aber nicht (der Server sieht regelmäßig nach): { kind, reason, since } oder nichts
+export const kaputt = a => a.status === 'running' && a.problem || null;
 export const artText = a => a.type === 'docker' ? 'Server-App' : 'Webseite';
 
 const jahr = t => new Date(t).getFullYear();
@@ -88,7 +90,7 @@ export function frist(a) {
   return h < 0 ? 'abgelaufen' : h < 1 ? 'noch wenige Minuten' : h < 48 ? `noch ${Math.floor(h)} Std.` : `noch ${Math.floor(h / 24)} Tage`;
 }
 export const statusText = a => abgelaufen(a) ? 'Abgelaufen' + (a.expires_at ? ' am ' + datum(a.expires_at) : '')
-  : lage(a) === 'stopped' ? 'Angehalten' : a.status === 'error' ? 'Fehler beim Bauen' : a.status === 'building' ? 'Wird gebaut'
+  : kaputt(a) ? (a.problem.kind === 'crashed' ? 'Abgestürzt' : 'Antwortet nicht') : lage(a) === 'stopped' ? 'Angehalten' : a.status === 'error' ? 'Fehler beim Bauen' : a.status === 'building' ? 'Wird gebaut'
   : a.expires_at ? 'Online, ' + frist(a) : 'Online, dauerhaft';
 export const mb = n => n < 1e6 ? Math.max(1, Math.round((n || 0) / 1e3)) + ' KB' : (n / 1e6).toLocaleString('de-DE', { maximumFractionDigits: 1 }) + ' MB';
 export const mehrzahl = (n, eins, viele) => `${n} ${n === 1 ? eins : viele}`;

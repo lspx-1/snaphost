@@ -95,6 +95,14 @@ db.exec(`
     kind TEXT NOT NULL DEFAULT 'change',
     undone_at TEXT
   );
+
+  -- Page views per app and day (services/besuche.js), nothing about the visitors
+  CREATE TABLE IF NOT EXISTS visits_daily (
+    app_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    views INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (app_id, day)
+  ) WITHOUT ROWID;
 `);
 
 // Safe column migrations
@@ -124,7 +132,13 @@ const migrations = [
   `ALTER TABLE apps ADD COLUMN expired_at TEXT`,
   `ALTER TABLE apps ADD COLUMN container_port INTEGER`, // port inside the container; internal_port is where the proxy finds it
   `CREATE INDEX IF NOT EXISTS idx_apps_deleted ON apps(deleted_at)`,
-  `ALTER TABLE deployments ADD COLUMN type TEXT` // static or docker, for going back to this version
+  `ALTER TABLE apps ADD COLUMN preview_error TEXT`, // why the last screenshot failed, in words for the user
+  `ALTER TABLE apps ADD COLUMN preview_build INTEGER`, // FASSUNG (aufnahme.js) that took it
+  `ALTER TABLE apps ADD COLUMN note TEXT`,
+  `ALTER TABLE apps ADD COLUMN source TEXT`, // folder on the PC of the last upload
+  `ALTER TABLE apps ADD COLUMN source_version INTEGER`, // the version that came from it
+  `ALTER TABLE deployments ADD COLUMN type TEXT`, // static or docker, for going back to this version
+  `ALTER TABLE apps ADD COLUMN hand_placed INTEGER DEFAULT 0` // lies where it is on purpose, sorting rules leave it alone
 ];
 for (const m of migrations) {
   try {
@@ -193,6 +207,7 @@ const stmts = {
   insertDeployment: db.prepare(`INSERT INTO deployments (id, app_id, version, size_bytes, created_at, type) VALUES (?, ?, ?, ?, ?, ?)`),
   listDeployments: db.prepare(`SELECT * FROM deployments WHERE app_id = ? ORDER BY version DESC`),
   deleteDeployments: db.prepare(`DELETE FROM deployments WHERE app_id = ?`),
+  deleteVisits: db.prepare(`DELETE FROM visits_daily WHERE app_id = ?`),
   touchApp: db.prepare(`UPDATE apps SET last_hit_at = ? WHERE id = ?`)
 };
 
@@ -297,7 +312,8 @@ export const appDb = {
       'expires_at', 'ttl', 'meta', 'version', 'password', 'status_message', 'spa',
       'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type',
       'folder_id', 'position', 'dock', 'icon', 'deleted_at', 'original_subdomain', 'expired_at',
-      'preview_state', 'preview_at', 'preview_color', 'page_title', 'size_bytes', 'container_port'
+      'preview_state', 'preview_at', 'preview_color', 'page_title', 'size_bytes', 'container_port',
+      'note', 'source', 'source_version', 'hand_placed'
     ];
     const fields = [];
     const values = [];
@@ -310,7 +326,7 @@ export const appDb = {
         if (key === 'meta' && typeof val === 'object') val = JSON.stringify(val);
         if (key === 'env_vars' && typeof val === 'object') val = JSON.stringify(val);
         if (key === 'icon' && val && typeof val === 'object') val = JSON.stringify(val);
-        if (key === 'spa' || key === 'dock') val = val ? 1 : 0;
+        if (key === 'spa' || key === 'dock' || key === 'hand_placed') val = val ? 1 : 0;
         values.push(val);
       }
     }
@@ -345,6 +361,7 @@ export const appDb = {
   deleteApp(id) {
     return tx(() => {
       stmts.deleteDeployments.run(id);
+      stmts.deleteVisits.run(id);
       return stmts.deleteApp.run(id);
     });
   },

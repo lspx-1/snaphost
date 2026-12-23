@@ -1,6 +1,6 @@
 // Der Zustand der Oberfläche: geladene Daten, Abonnenten, sofortige Änderungen mit Speichern im Hintergrund.
 //
-// daten            { apps, folders, info, trashCount, canUndo, wallpaper, geladen }
+// daten            { apps, folders, info, trashCount, canUndo, wallpaper, tiles, sortRules, geladen }
 // lade()           holt /api/home neu (mit ETag), meldet Änderungen an alle Abonnenten
 // abonniere(fn)    fn() bei jeder Änderung
 // app(id|subdomain), ordner(id|Name), inOrdner(id), ORDNER_ABGELAUFEN
@@ -12,7 +12,7 @@ import { melde, kurz, setzUhr, zeit, abgelaufen, mehrzahl } from './teile.js';
 
 export const ORDNER_ABGELAUFEN = 'abgelaufen';
 export const DOCK_MAX = 6;
-export const daten = { apps: [], folders: [], info: {}, trashCount: 0, canUndo: false, wallpaper: null, geladen: false };
+export const daten = { apps: [], folders: [], info: {}, trashCount: 0, canUndo: false, wallpaper: null, tiles: {}, sortRules: [], geladen: false };
 
 const leute = new Set();
 export const abonniere = fn => { leute.add(fn); return () => leute.delete(fn); };
@@ -42,6 +42,7 @@ function setze(text) {
   const alt = new Map(daten.apps.map(a => [a.id, a]));
   daten.apps = (j.apps || []).map(a => { const v = alt.get(a.id); if (!v) return a; for (const k of Object.keys(v)) if (!(k in a)) delete v[k]; return Object.assign(v, a); });
   daten.folders = j.folders || []; daten.info = j.info || {}; daten.wallpaper = j.wallpaper || null;
+  daten.tiles = j.tiles || {}; daten.sortRules = j.sortRules || [];
   daten.trashCount = j.trashCount || 0; daten.canUndo = !!j.canUndo; daten.geladen = true;
 }
 /** Letzte Antwort aus sessionStorage, damit die Startseite sofort steht. */

@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import mime from 'mime-types';
 import { config } from '../config.js';
+import { sendeFehler } from '../utils/fehlerseite.js';
 
 export const staticService = {
   /**
@@ -9,7 +10,11 @@ export const staticService = {
    * (Checks if files are nested in dist/, build/, public/ or at root)
    */
   getContentRoot(appId) {
-    const baseDir = path.join(config.appsDir, appId, 'content');
+    return this.rootIn(path.join(config.appsDir, appId, 'content'));
+  },
+
+  /** The same for any folder with the files of an app, e.g. an older version. */
+  rootIn(baseDir) {
     if (!fs.existsSync(baseDir)) return null;
 
     // Check if index.html is directly in root
@@ -37,26 +42,22 @@ export const staticService = {
     return baseDir;
   },
 
+  /** Is there a file for this path? If not, visitors get the index.html of the root instead, also with status 200. */
+  hasPage(appId, reqPath) {
+    const root = this.getContentRoot(appId);
+    let file;
+    try { file = path.normalize(path.join(root, decodeURIComponent(reqPath))); } catch { return false; }
+    if (!file.startsWith(root)) return false;
+    return [file, path.join(file, 'index.html')].some((f) => fs.existsSync(f) && fs.statSync(f).isFile());
+  },
+
   /**
    * Serve a file for an HTTP request
    */
   serve(req, res, app) {
     const root = this.getContentRoot(app.id);
     if (!root || !fs.existsSync(root)) {
-      return res.status(404).send(`
-        <!DOCTYPE html>
-        <html lang="de">
-        <head><meta charset="utf-8"><title>App-Inhalt nicht gefunden</title>
-        <style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;}</style>
-        </head>
-        <body>
-          <div>
-            <h1>📦 Keine Dateien gefunden</h1>
-            <p>Für die App <strong>${app.subdomain}</strong> wurden keine Web-Dateien gefunden.</p>
-          </div>
-        </body>
-        </html>
-      `);
+      return sendeFehler(req, res, 'leer', app.subdomain);
     }
 
     // Parse requested path and sanitize
@@ -70,7 +71,7 @@ export const staticService = {
       .split(/[\\/]+/)
       .some((seg) => seg.startsWith('.') && seg !== '.well-known' && seg !== '.' && seg !== '..');
     if (hasHiddenSegment) {
-      return res.status(404).send('Not Found');
+      return sendeFehler(req, res, 'pfad', app.subdomain);
     }
 
     let filePath = path.normalize(path.join(root, reqPath));
@@ -106,19 +107,6 @@ export const staticService = {
     }
 
     // 404
-    res.status(404).send(`
-      <!DOCTYPE html>
-      <html lang="de">
-      <head><meta charset="utf-8"><title>404 - Datei nicht gefunden</title>
-      <style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;text-align:center;}</style>
-      </head>
-      <body>
-        <div>
-          <h1>404 - Nicht gefunden</h1>
-          <p>Die angeforderte Datei existiert auf <strong>${app.subdomain}</strong> nicht.</p>
-        </div>
-      </body>
-      </html>
-    `);
+    sendeFehler(req, res, req.path === '/' ? 'leer' : 'pfad', app.subdomain);
   }
 };

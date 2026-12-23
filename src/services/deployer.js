@@ -7,10 +7,13 @@ import { appDb, tx } from '../db.js';
 import { HttpError } from '../utils/errors.js';
 import { withAppLock } from '../utils/lock.js';
 import { generateSlug, sanitizeSubdomain, extractBaseSlug, resolveUniqueSlug } from '../utils/slug.js';
-import { dockerService } from './docker.js';
+import { dockerService, isAutomaticDockerfile } from './docker.js';
 import { library } from './library.js';
 import { previews } from './previews.js';
-import { hasContent, sizes } from './storage.js';
+import { ruleFolderFor } from './sortieren.js';
+import { hasContent, measure, sizes } from './storage.js';
+import { gesundheit } from './gesundheit.js';
+import { sichereVorher } from './sicherung.js';
 import { parseJson, PASSWORD_MASK } from './view.js';
 
 const MAX_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
@@ -52,6 +55,12 @@ function swapContent(app, newDir, save) {
   }
 }
 
+/** Code for a server and not for a browser? */
+function isNodeCode(file) {
+  const code = fs.readFileSync(file, 'utf-8');
+  return /\.listen\s*\(|\bcreateServer\b|\brequire\s*\(|\bprocess\.(env|argv)\b|\bfrom\s*['"](node:|express|fastify|koa|hono)/.test(code);
+}
+
 /** Upload fields must fit into the database before anything is changed. */
 function checkFields({ ttl, title, password, internalPort }) {
   for (const [name, value] of Object.entries({ ttl, title, password })) {
@@ -81,8 +90,39 @@ function currentApp(appId) {
 }
 
 /** Port inside the container. Apps from before container_port: ask Docker while the old container still exists. */
-async function containerPort(app) {
+export async function containerPort(app) {
   return app.container_port || await dockerService.getExposedPort(app.container_id) || app.internal_port || 3000;
+}
+
+/** The container gets its Dockerfile from the settings again, see isAutomaticDockerfile. */
+function dropAutomaticDockerfile(dir, app) {
+  const file = path.join(dir, 'Dockerfile');
+  if (!fs.existsSync(file) || !fs.lstatSync(file).isFile()) return;
+  if (isAutomaticDockerfile(fs.readFileSync(file, 'utf-8'), { start: app.start_cmd, build: app.build_cmd })) fs.rmSync(file);
+}
+
+/** Environment of an app as an object. Very old entries are lists of "NAME=value". */
+export function envOf(app) {
+  const env = parseJson(app.env_vars, null);
+  if (Array.isArray(env)) return Object.fromEntries(env.map(String).map((x) => [x.split('=')[0], x.slice(x.indexOf('=') + 1)]));
+  return env && typeof env === 'object' ? env : {};
+}
+
+/**
+ * What an edited deploy.json changes. Everything else in it is old news: since the last upload the app may have
+ * got another name, a longer life or other values in the environment, and an edit must not take that back.
+ */
+function manifestChanges(before, after, app) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const changes = Object.fromEntries(Object.entries(after).filter(([key, value]) => key !== 'env' && !same(value, before[key])));
+  for (const key of ['start', 'build']) if (before[key] !== undefined && after[key] === undefined) changes[key] = null;
+  const [was, is] = [before.env || {}, after.env || {}];
+  if (!same(was, is)) {
+    changes.env = envOf(app);
+    for (const name of Object.keys(was)) if (!(name in is)) delete changes.env[name];
+    for (const [name, value] of Object.entries(is)) if (!same(value, was[name])) changes.env[name] = value;
+  }
+  return changes;
 }
 
 export const deployerService = {
@@ -115,13 +155,27 @@ export const deployerService = {
   },
 
   /**
-   * Auto-detect if app is static or docker
+   * Auto-detect if app is static or docker. Many pages keep their script in app.js next to index.html:
+   * only code for Node makes that a server app. When in doubt docker, a page would show its source code.
    */
   detectType(contentDir) {
-    if (fs.existsSync(path.join(contentDir, 'Dockerfile'))) return 'docker';
-    if (fs.existsSync(path.join(contentDir, 'package.json'))) return 'docker';
-    if (fs.existsSync(path.join(contentDir, 'server.js')) || fs.existsSync(path.join(contentDir, 'app.js'))) return 'docker';
-    return 'static';
+    const has = (name) => fs.existsSync(path.join(contentDir, name));
+    if (has('Dockerfile') || has('package.json') || has('server.js')) return 'docker';
+    if (!has('app.js')) return 'static';
+    return has('index.html') && !isNodeCode(path.join(contentDir, 'app.js')) ? 'static' : 'docker';
+  },
+
+  /**
+   * Type of an update that does not name one: like before. Another one only if the files say so and also
+   * agreed with the type until now, else it was chosen by hand.
+   */
+  typeOfUpdate(app, uploadDir) {
+    const contentDir = path.join(config.appsDir, app.id, 'content');
+    const detected = this.detectType(uploadDir);
+    if (detected === app.type || !fs.existsSync(contentDir)) return detected;
+    const server = (dir) => ['Dockerfile', 'server.js'].some((name) => fs.existsSync(path.join(dir, name)));
+    if (server(uploadDir) && !server(contentDir)) return 'docker';
+    return this.detectType(contentDir) === app.type ? detected : app.type;
   },
 
   /**
@@ -134,9 +188,11 @@ export const deployerService = {
   },
 
   /**
-   * Deploy or Update an Application
+   * Deploy or Update an Application.
+   * fill(contentDir) writes the files itself instead of an upload, settings then stand in for its deploy.json.
+   * onAddress(subdomain) is called as soon as a new app exists, long before a server app is built.
    */
-  async deploy({ filePath, originalFilename = '', rawHtml, customSubdomain, ttl, requestedType, title, internalPort, password, spa, folder }) {
+  async deploy({ filePath, originalFilename = '', rawHtml, customSubdomain, ttl, requestedType, title, internalPort, password, spa, folder, source, fill, settings, meta, onAddress }) {
     // 1. Check if a custom subdomain was given and if it already exists -> In-Place UPDATE / REDEPLOY
     let existingApp = null;
     let finalSubdomain = null;
@@ -160,7 +216,8 @@ export const deployerService = {
         title,
         internalPort,
         password,
-        spa
+        spa,
+        source
       });
     }
 
@@ -192,7 +249,18 @@ export const deployerService = {
     let isHtmlDirect = false;
 
     // Unpack or write content
-    if (rawHtml && typeof rawHtml === 'string') {
+    if (fill) {
+      try {
+        await fill(contentDir);
+      } catch (err) {
+        fs.rmSync(appDir, { recursive: true, force: true });
+        throw err;
+      }
+      if (appDb.getAppBySubdomain(finalSubdomain)) { // taken while the files were being written
+        fs.rmSync(appDir, { recursive: true, force: true });
+        throw new HttpError(409, `Die Adresse '${finalSubdomain}' ist gerade vergeben worden. Nimm eine andere.`);
+      }
+    } else if (rawHtml && typeof rawHtml === 'string') {
       fs.writeFileSync(path.join(contentDir, 'index.html'), rawHtml, 'utf-8');
       isHtmlDirect = true;
     } else if (filePath && (originalFilename.toLowerCase().endsWith('.html') || originalFilename.toLowerCase().endsWith('.htm'))) {
@@ -211,7 +279,8 @@ export const deployerService = {
       throw new Error('Keine Datei oder HTML-Inhalt zum Bereitstellen übergeben.');
     }
 
-    const manifest = this.readManifest(contentDir, appId);
+    const manifest = settings || this.readManifest(contentDir, appId);
+    if (settings) dropAutomaticDockerfile(contentDir, { start_cmd: settings.start, build_cmd: settings.build });
 
     // Calculate uploaded size
     let sizeBytes = 0;
@@ -219,6 +288,8 @@ export const deployerService = {
       sizeBytes = fs.statSync(filePath).size;
     } else if (rawHtml) {
       sizeBytes = Buffer.byteLength(rawHtml, 'utf-8');
+    } else {
+      sizeBytes = (await measure(contentDir)).bytes;
     }
 
     let appType = isHtmlDirect ? 'static' : (requestedType || manifest.type);
@@ -260,19 +331,23 @@ export const deployerService = {
       build_cmd: buildCmd,
       env_vars: envVars,
       size_bytes: sizeBytes,
-      meta: { version: 1 }
+      meta: { version: 1, ...meta }
     };
 
     try {
       if (resolvedPassword === PASSWORD_MASK) throw new HttpError(400, `„${PASSWORD_MASK}“ steht nur für ein gesetztes Passwort. Gib ein echtes Passwort an.`);
       tx(() => {
-        appDb.createApp({ ...appRecord, ...library.placeNewApp(finalSubdomain, folder) });
+        const place = library.placeNewApp(finalSubdomain, folder, folder ? null : ruleFolderFor(appRecord));
+        appDb.createApp({ ...appRecord, ...place });
+        if (folder && !place.folder_id) appDb.updateApp(appId, { hand_placed: true }); // explicitly on the home screen
+        if (source) appDb.updateApp(appId, { source, source_version: 1 });
         appDb.recordDeployment(appId, 1, sizeBytes, appType);
       });
     } catch (err) {
       fs.rmSync(appDir, { recursive: true, force: true });
       throw err;
     }
+    onAddress?.(finalSubdomain);
 
     if (appType === 'docker') {
       await withAppLock(appId, async () => {
@@ -295,7 +370,7 @@ export const deployerService = {
           appDb.updateApp(appId, {
             status: 'error',
             status_message: dockerErr.message,
-            meta: { error: dockerErr.message }
+            meta: { error: dockerErr.message, ...meta }
           });
           throw dockerErr;
         }
@@ -361,8 +436,16 @@ export const deployerService = {
     });
   },
 
-  async _update(app, { filePath, originalFilename = '', rawHtml, ttl, requestedType, title, internalPort, password, spa }) {
+  /**
+   * fill(uploadDir, app) writes the files itself instead of an upload. The settings of the app then stay,
+   * only what is new in deploy.json counts. expectedVersion: refuse if someone else was faster.
+   */
+  async _update(app, { filePath, originalFilename = '', rawHtml, ttl, requestedType, title, internalPort, password, spa, source, fill, expectedVersion }) {
     checkFields({ ttl, title, password, internalPort });
+    if (expectedVersion && Number(expectedVersion) !== (app.version || 1)) {
+      throw new HttpError(409, `„${app.subdomain}“ hat inzwischen Version ${app.version || 1}, nicht ${expectedVersion}. Es wurde nichts geändert. Sieh dir den neuen Stand an (diff_versions, read_file) und versuch es damit noch einmal.`);
+    }
+    if (fill) requestedType ||= app.type; // decided here, with the lock: guessing could turn a server app into a page that shows its source code
     const appId = app.id;
     const appDir = path.join(config.appsDir, appId);
     // After a rollback the higher numbers are taken: never reuse one, its backup would be overwritten
@@ -377,7 +460,10 @@ export const deployerService = {
 
     let isHtmlDirect = false;
     try {
-      if (rawHtml && typeof rawHtml === 'string') {
+      if (fill) {
+        await fill(uploadDir, app);
+        dropAutomaticDockerfile(uploadDir, app);
+      } else if (rawHtml && typeof rawHtml === 'string') {
         fs.writeFileSync(path.join(uploadDir, 'index.html'), rawHtml, 'utf-8');
         isHtmlDirect = true;
       } else if (filePath && /\.html?$/i.test(originalFilename)) {
@@ -390,10 +476,12 @@ export const deployerService = {
       }
     } catch (err) {
       fs.rmSync(uploadDir, { recursive: true, force: true });
+      if (err instanceof HttpError) throw err;
       throw new Error(`Die Datei ließ sich nicht entpacken, die bisherige Version bleibt online: ${err.message}`);
     }
 
-    const manifest = this.readManifest(uploadDir, appId);
+    let manifest = this.readManifest(uploadDir, appId);
+    if (fill) manifest = manifestChanges(this.readManifest(path.join(appDir, 'content'), appId), manifest, app);
 
     // Calculate uploaded size
     let sizeBytes = 0;
@@ -401,19 +489,21 @@ export const deployerService = {
       sizeBytes = fs.statSync(filePath).size;
     } else if (rawHtml) {
       sizeBytes = Buffer.byteLength(rawHtml, 'utf-8');
+    } else {
+      sizeBytes = (await measure(uploadDir)).bytes;
     }
 
     // 2. Determine Type
-    let appType = isHtmlDirect ? 'static' : (requestedType || manifest.type || app.type);
-    if (!requestedType || requestedType === 'auto') {
-      appType = isHtmlDirect ? 'static' : this.detectType(uploadDir);
-    }
+    let appType = isHtmlDirect ? 'static' : [requestedType, manifest.type].find((t) => t && t !== 'auto');
     if (appType === 'node' || appType === 'nodejs' || appType === 'container') {
       appType = 'docker';
     }
-    if (appType !== 'docker' && appType !== 'static') appType = this.detectType(uploadDir);
+    if (appType !== 'docker' && appType !== 'static') appType = this.typeOfUpdate(app, uploadDir);
 
     const port = internalPort || manifest.port || (appType === 'docker' ? await containerPort(app) : undefined);
+
+    // A new version may change the saved data in a way the old one cannot read. Never stops the update
+    const saved = await sichereVorher(app, `Vor dem Update auf Version ${nextVersion}`);
 
     // 3. Everything about the new version is saved together with its files, before the build: a change made
     // during the build stays, and after a crash the database still tells which version is there
@@ -428,6 +518,7 @@ export const deployerService = {
       container_port: port
     };
 
+    if (source) Object.assign(updates, { source, source_version: nextVersion });
     if (title || manifest.name) updates.title = title || manifest.name;
     if (ttl || manifest.ttl) {
       updates.ttl = String(ttl || manifest.ttl);
@@ -462,7 +553,14 @@ export const deployerService = {
       status: 'running',
       expiresAt: updated.expires_at,
       ttl: updated.ttl,
-      folder: library.folderNames().get(updated.folder_id) || null
+      folder: library.folderNames().get(updated.folder_id) || null,
+      backup: saved.backup, // of the saved data, before this update
+      hint: [
+        // The folder was behind: changes made elsewhere (edit_files, another PC) are no longer online
+        source && app.source_version && app.source_version !== app.version
+          && `Vorher war Version ${app.version} online, aus einem Ordner kam zuletzt Version ${app.source_version}. Änderungen dazwischen fehlen jetzt vielleicht: diff_versions zeigt den Unterschied, rollback_app holt Version ${app.version} zurück.`,
+        saved.hint
+      ].filter(Boolean).join(' ') || undefined
     };
   },
 
@@ -573,6 +671,8 @@ export const deployerService = {
     const type = this.typeOfVersion(app, versionToRestore, stagingDir);
     const port = type === 'docker' ? await containerPort(app) : undefined;
 
+    const saved = await sichereVorher(app, `Vor dem Wechsel auf Version ${versionToRestore}`);
+
     // The version we are leaving is kept too, so going forward again stays possible
     swapContent(app, stagingDir, () => appDb.updateApp(app.id, {
       version: versionToRestore,
@@ -590,7 +690,9 @@ export const deployerService = {
       message: `Erfolgreich auf Version v${versionToRestore} zurückgesetzt.`,
       version: versionToRestore,
       restoredVersion: versionToRestore,
-      url: this.formatUrl(app.subdomain)
+      url: this.formatUrl(app.subdomain),
+      backup: saved.backup,
+      hint: saved.hint
     };
   },
 
@@ -653,6 +755,7 @@ export const deployerService = {
     // Docker picks a new host port on every start
     const endpoint = await dockerService.getContainerEndpoint(app.container_id, app.container_port || app.internal_port);
     if (endpoint) appDb.updateApp(app.id, { internal_host: endpoint.host, internal_port: endpoint.port });
+    gesundheit.vergiss(app.id);
     return true;
   },
 

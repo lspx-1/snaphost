@@ -54,10 +54,15 @@ export async function starte({ dataDir = neuerOrdner(), docker = null, env = {} 
   let ausgabe = '';
   kind.stdout.on('data', (d) => { ausgabe += d; });
   kind.stderr.on('data', (d) => { ausgabe += d; });
-  await bis(() => {
-    if (kind.exitCode !== null) throw new Error(`Server beendet:\n${ausgabe}`);
-    return /läuft auf Port/.test(ausgabe) && (!docker || /Erfolgreich verbunden/.test(ausgabe));
-  }, 'Serverstart');
+  try {
+    await bis(() => {
+      if (kind.exitCode !== null) throw new Error(`Server beendet:\n${ausgabe}`);
+      return /läuft auf Port/.test(ausgabe) && (!docker || /Erfolgreich verbunden/.test(ausgabe));
+    }, 'Serverstart', 30000);
+  } catch (err) {
+    kind.kill(); // sonst belegt er den Port für alle folgenden Tests
+    throw err;
+  }
 
   const db = new DatabaseSync(path.join(dataDir, 'snaphost.db'));
   db.exec('PRAGMA busy_timeout = 5000');
@@ -114,12 +119,15 @@ export async function starte({ dataDir = neuerOrdner(), docker = null, env = {} 
 export async function falschesDocker() {
   const container = new Map();
   const protokoll = [];
-  const docker = { container, protokoll, bauzeit: 0 };
+  // beimStart(c) → false: der Container stürzt gleich nach dem Start ab. c.stumm: läuft, antwortet aber nie. c.code: Antwortstatus
+  const docker = { container, protokoll, bauzeit: 0, stopzeit: 0, beimStart: null, stopKaputt: false };
 
   const finde = (ref) => [...container.values()].find((c) => c.id === ref || c.name === ref);
   const start = async (c) => {
     if (c.server) await halt(c);
-    c.server = http.createServer((q, r) => r.end(`Container ${c.name}`));
+    c.state = {};
+    if (docker.beimStart?.(c) === false) { c.state = { ExitCode: 1, ...c.state }; return; }
+    c.server = http.createServer((q, r) => { if (c.stumm) return; r.statusCode = c.code || 200; r.setHeader('Content-Type', 'text/html'); r.end(`Container ${c.name}`); });
     await new Promise((r) => c.server.listen(0, '127.0.0.1', r)); // wie Docker: jedes Mal ein neuer Port
     c.port = c.server.address().port;
   };
@@ -155,9 +163,9 @@ export async function falschesDocker() {
     const c = finde(ref);
     if (!c) return json(404, { message: 'No such container' });
     if (req.method !== 'GET') protokoll.push(`${aktion || 'remove'} ${c.name}`);
-    if (aktion === 'json') return json(200, { Id: c.id, State: { Running: !!c.server }, NetworkSettings: { Ports: c.server ? { [Object.keys(c.auftrag.ExposedPorts)[0]]: [{ HostIp: '127.0.0.1', HostPort: String(c.port) }] } : {}, Networks: {} } });
+    if (aktion === 'json') return json(200, { Id: c.id, State: { Running: !!c.server, ...c.state }, NetworkSettings: { Ports: c.server ? { [Object.keys(c.auftrag.ExposedPorts)[0]]: [{ HostIp: '127.0.0.1', HostPort: String(c.port) }] } : {}, Networks: {} } });
     if (aktion === 'start' || aktion === 'restart') { await start(c); return json(204); }
-    if (aktion === 'stop') { await halt(c); return json(204); }
+    if (aktion === 'stop') { if (docker.stopKaputt) return json(500, { message: 'klemmt' }); await halt(c); await warte(docker.stopzeit); return json(204); }
     if (req.method === 'DELETE') { await halt(c); container.delete(c.id); return json(204); }
     json(404, { message: 'unbekannt' });
   });
@@ -165,6 +173,7 @@ export async function falschesDocker() {
   const name = `snaphost-test-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
   docker.socket = process.platform === 'win32' ? `//./pipe/${name}` : path.join(os.tmpdir(), `${name}.sock`);
   await new Promise((r) => server.listen(docker.socket, r));
+  server.unref(); // scheitert ein before(), soll der Lauf nicht für immer hängen
   docker.stoppe = async () => {
     for (const c of container.values()) await halt(c);
     server.closeAllConnections();

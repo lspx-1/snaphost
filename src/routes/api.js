@@ -10,13 +10,16 @@ import { dockerService } from '../services/docker.js';
 import { library, iconNames } from '../services/library.js';
 import { trash } from '../services/trash.js';
 import { wallpapers } from '../services/wallpapers.js';
+import { homeExtras } from '../services/startseite.js';
 import { findCleanupCandidates } from '../services/cleanup.js';
-import { hasContent, sizes } from '../services/storage.js';
+import { hasContent } from '../services/storage.js';
+import { leere } from '../services/datentausch.js';
 import { liveStatuses, presentApp, presentTrashed, PASSWORD_MASK } from '../services/view.js';
 import { HttpError } from '../utils/errors.js';
 import { requireAuth } from '../middleware/auth.js';
 import { sanitizeSubdomain } from '../utils/slug.js';
 import { withAppLock } from '../utils/lock.js';
+import { orStillBuilding, orStillWorking, wantsEarly } from '../utils/warten.js';
 import { getVersion } from '../services/updater.js';
 import AdmZip from 'adm-zip';
 import { DatabaseSync } from 'node:sqlite';
@@ -36,6 +39,9 @@ const upload = multer({
 // API keys belong to agents and scripts: they never get a password in clear text
 const viewOptions = (req) => ({ folderNames: library.folderNames(), forApiKey: req.authType === 'api_key' });
 
+/** Moved by the user in the interface, not by an agent: the sorting rules then leave the app alone. */
+const byHand = (req) => req.authType === 'session';
+
 /** Route that answers errors as JSON: HttpError with its own status, everything else as 500. */
 const route = (fn) => async (req, res) => {
   try {
@@ -46,6 +52,25 @@ const route = (fn) => async (req, res) => {
     res.status(err.status || 500).json({ ok: false, success: false, error: err.message });
   }
 };
+
+/** After a failed build: the app exists nevertheless. Whoever does not know that creates a second one. */
+function failedBuildHint(before, slug) {
+  const app = before ? appDb.getAppById(before.id) : slug && appDb.getAppBySubdomain(slug);
+  if (app?.status !== 'error' || app.version === before?.version) return undefined;
+  return before
+    ? `Version ${app.version} von '${app.subdomain}' ist gespeichert, startet aber nicht. get_logs zeigt den Grund. Bessere nach, oder nimm rollback_app, dann läuft wieder die vorige Version.`
+    : `'${app.subdomain}' ist angelegt, startet aber nicht. get_logs zeigt den Grund. Bessere mit edit_files nach oder schick deploy mit slug: "${app.subdomain}", ohne slug entsteht eine zweite App.`;
+}
+
+/** Free text about a project: what it is, what is still open. */
+function cleanNote(value) {
+  const text = String(value ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f]/g, '').trim();
+  if (text.length > 4000) throw new HttpError(400, `Die Notiz ist mit ${text.length} Zeichen zu lang, höchstens 4000.`);
+  return text || null;
+}
+
+/** Folder on the PC of the last upload. Only shown, never opened by the server. */
+const cleanSource = (value) => (['string', 'number'].includes(typeof value) ? String(value).replace(/[\u0000-\u001f]/g, '').trim().slice(0, 500) : '') || null;
 
 // -------------------------------------------------------------
 // 1. Deploy App (ZIP file upload)
@@ -65,21 +90,29 @@ apiRouter.post('/deploy', requireAuth, upload.single('file'), async (req, res) =
 
   const uploadedPath = req.file?.path;
   const originalFilename = req.file?.originalname || '';
+  const wanted = req.body.slug || req.body.name || req.body.subdomain;
+  const before = typeof wanted === 'string' ? appDb.getAppBySubdomain(sanitizeSubdomain(wanted)) : null;
+  let address = before?.subdomain;
+  let work = null;
 
   try {
-    const result = await deployerService.deploy({
+    work = deployerService.deploy({
       filePath: uploadedPath,
       originalFilename,
       rawHtml,
-      customSubdomain: req.body.slug || req.body.name || req.body.subdomain,
+      customSubdomain: wanted,
       ttl: req.body.ttl,
       requestedType: req.body.type,
       title: library.cleanTitle(req.body.title || req.body.name || ''),
       internalPort: req.body.port ? parseInt(req.body.port, 10) : undefined,
       password: req.body.password,
       spa: req.body.spa,
-      folder: req.body.folder
+      folder: req.body.folder,
+      source: cleanSource(req.body.source),
+      onAddress: (slug) => { address = slug; }
     });
+    const result = wantsEarly(req) ? await orStillBuilding(work, () => address) : await work;
+    if (result.building) return res.status(202).json({ ok: true, success: true, ...result, url: address ? deployerService.formatUrl(address) : undefined });
 
     const appOrSite = result.app || result;
     res.status(201).json({
@@ -95,13 +128,12 @@ apiRouter.post('/deploy', requireAuth, upload.single('file'), async (req, res) =
     res.status(400).json({
       ok: false,
       success: false,
-      error: err.message
+      error: err.message,
+      hint: failedBuildHint(before, address)
     });
   } finally {
-    // Clean up temporary uploaded file
-    if (uploadedPath && fs.existsSync(uploadedPath)) {
-      fs.unlinkSync(uploadedPath);
-    }
+    // Clean up temporary uploaded file, but not while the work may still read it
+    Promise.resolve(work).catch(() => {}).then(() => { if (uploadedPath) fs.rm(uploadedPath, { force: true }, () => {}); });
   }
 });
 
@@ -130,6 +162,7 @@ apiRouter.get('/home', requireAuth, route(async (req, res) => {
     trashCount: appDb.countTrash(),
     canUndo: library.canUndo(),
     wallpaper: wallpapers.current(),
+    ...homeExtras(),
     info: buildInfo()
   };
   // The time is not part of the ETag, otherwise no answer would ever be "unchanged"
@@ -165,7 +198,7 @@ apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, route(
   if (!app) throw new HttpError(404, 'App/Site nicht gefunden');
 
   const body = req.body || {};
-  for (const key of ['ttl', 'title', 'name', 'password', 'start', 'build']) {
+  for (const key of ['ttl', 'title', 'name', 'password', 'start', 'build', 'note', 'source']) {
     if (body[key] !== undefined && body[key] !== null && !['string', 'number'].includes(typeof body[key])) {
       throw new HttpError(400, `"${key}" muss Text sein.`);
     }
@@ -213,6 +246,11 @@ apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, route(
   if (body.start !== undefined) updates.start_cmd = body.start;
   if (body.build !== undefined) updates.build_cmd = body.build;
   if (body.env !== undefined) updates.env_vars = body.env;
+  if (body.note !== undefined) updates.note = cleanNote(body.note);
+  if (body.source !== undefined) {
+    updates.source = cleanSource(body.source);
+    updates.source_version = null; // only an upload knows which version came from there
+  }
 
   // Name, folder, place, dock and icon belong to the library: same rules and same undo as sorting
   const move = {};
@@ -222,7 +260,7 @@ apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, route(
 
   const undoId = tx(() => {
     const moved = Object.keys(move).length
-      ? library.organize({ moves: [{ app: app.id, ...move }], reason: `${app.subdomain} geändert` })
+      ? library.organize({ moves: [{ app: app.id, ...move }], reason: `${app.subdomain} geändert` }, { byHand: byHand(req) })
       : null;
     appDb.updateApp(app.id, updates);
     return moved?.undoId || null;
@@ -270,7 +308,8 @@ apiRouter.post(['/apps/:identifier/deploy', '/sites/:identifier/deploy'], requir
       title: library.cleanTitle(req.body.title || req.body.name || ''),
       internalPort: req.body.port ? parseInt(req.body.port, 10) : undefined,
       password: req.body.password,
-      spa: req.body.spa
+      spa: req.body.spa,
+      source: cleanSource(req.body.source)
     });
 
     const appOrSite = result.app || result;
@@ -296,7 +335,8 @@ apiRouter.post(['/apps/:identifier/deploy', '/sites/:identifier/deploy'], requir
 // -------------------------------------------------------------
 apiRouter.post(['/apps/:identifier/rebuild', '/sites/:identifier/rebuild'], requireAuth, async (req, res) => {
   try {
-    const result = await deployerService.rebuild(req.params.identifier);
+    const work = deployerService.rebuild(req.params.identifier);
+    const result = wantsEarly(req) ? await orStillBuilding(work, req.params.identifier) : await work;
     res.json({ ok: true, success: true, ...result });
   } catch (err) {
     res.status(err.status || 400).json({ ok: false, success: false, error: err.message });
@@ -309,7 +349,8 @@ apiRouter.post(['/apps/:identifier/rebuild', '/sites/:identifier/rebuild'], requ
 apiRouter.post(['/apps/:identifier/rollback', '/sites/:identifier/rollback'], requireAuth, async (req, res) => {
   try {
     const targetVersion = req.body?.version ? parseInt(req.body.version, 10) : null;
-    const result = await deployerService.rollback(req.params.identifier, targetVersion);
+    const work = deployerService.rollback(req.params.identifier, targetVersion);
+    const result = wantsEarly(req) ? await orStillBuilding(work, req.params.identifier) : await work;
     res.json({ ok: true, success: true, ...result });
   } catch (err) {
     res.status(400).json({ ok: false, success: false, error: err.message });
@@ -322,7 +363,9 @@ apiRouter.post(['/apps/:identifier/rollback', '/sites/:identifier/rollback'], re
 apiRouter.post(['/apps/:identifier/restart', '/sites/:identifier/restart'], requireAuth, route(async (req, res) => {
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
   if (!app) throw new HttpError(404, 'App nicht gefunden');
-  await deployerService.restart(app.id);
+  const work = deployerService.restart(app.id).then(() => ({}));
+  const late = wantsEarly(req) ? await orStillBuilding(work, app.subdomain) : await work;
+  if (late.building) return res.json({ ok: true, success: true, ...late });
   res.json({ ok: true, success: true, message: app.type === 'static' ? 'Statische Seite wieder online gestellt.' : 'Container erfolgreich neu gestartet' });
 }));
 
@@ -365,6 +408,8 @@ apiRouter.get(['/apps/:identifier/logs', '/sites/:identifier/logs'], requireAuth
   if (app.type === 'docker' && app.container_id) {
     const cLogs = await dockerService.getLogs(app.container_id, Math.min(Math.max(parseInt(req.query.tail, 10) || 200, 1), 5000));
     combined += '=== CONTAINER RUNTIME LOGS ===\n' + cLogs;
+  } else if (app.type === 'docker' && (!combined || !['error', 'building'].includes(app.status))) {
+    combined += '=== CONTAINER RUNTIME LOGS ===\nKein Container vorhanden, darum gibt es keine Logs. Ein Neustart (restart_app) baut ihn neu.';
   } else if (!combined) {
     combined = 'Statische Seite aktiv. Keine Fehlermeldungen oder Server-Logs vorhanden.';
   }
@@ -612,22 +657,20 @@ apiRouter.delete(['/apps/:identifier/data', '/sites/:identifier/data'], requireA
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
   if (!app) return res.status(404).json({ ok: false, success: false, error: 'App nicht gefunden' });
 
-  const dataDir = path.join(config.appsDir, app.id, 'data');
   try {
-    await withAppLock(app.id, async () => {
-      const current = appDb.getAppById(app.id);
-      if (!current || current.deleted_at) throw new HttpError(404, 'App nicht gefunden');
-      fs.rmSync(dataDir, { recursive: true, force: true });
-      fs.mkdirSync(dataDir, { recursive: true });
-      // If container running, restart it to re-initialize fresh schemas
-      if (current.type === 'docker' && current.container_id && current.status === 'running') await deployerService._startContainer(current).catch(() => {});
+    const work = leere(app.id, { ohneSicherung: ['1', 'true'].includes(String(req.query.without_backup ?? '')) });
+    const { vorher, working, message } = wantsEarly(req) ? await orStillWorking(work, () => ({ working: true, message: `Die Daten von '${app.subdomain}' werden noch gelöscht. Sieh in etwa einer Minute mit get_data nach. Schick denselben Auftrag nicht noch einmal.` })) : await work;
+    if (working) return res.json({ ok: true, success: true, working, message });
+    res.json({
+      ok: true,
+      success: true,
+      message: `Persistenter Speicher für '${app.subdomain}' wurde erfolgreich zurückgesetzt.${vorher ? ` Der bisherige Stand liegt als Sicherung ${vorher.id} bereit, restore_backup holt ihn zurück.` : ''}`,
+      backup: vorher?.id
     });
   } catch (err) {
-    return res.status(err.status || 500).json({ ok: false, success: false, error: err.message });
+    if (!(err instanceof HttpError)) console.error(`[API] ${req.method} ${req.originalUrl}:`, err);
+    res.status(err.status || 500).json({ ok: false, success: false, error: err.message });
   }
-  sizes.refresh(app.id);
-
-  res.json({ ok: true, success: true, message: `Persistenter Speicher für '${app.subdomain}' wurde erfolgreich zurückgesetzt.` });
 });
 
 // -------------------------------------------------------------
@@ -719,7 +762,7 @@ apiRouter.delete('/folders/:id', requireAuth, route(async (req, res) => {
 }));
 
 apiRouter.post('/organize', requireAuth, route(async (req, res) => {
-  const { changes, undoId } = library.organize(req.body || {});
+  const { changes, undoId } = library.organize(req.body || {}, { byHand: byHand(req) });
   res.json({ ok: true, changes, undoId, folders: library.listFolders() });
 }));
 

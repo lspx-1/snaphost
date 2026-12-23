@@ -8,6 +8,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 
+const megabytes = (value, standard) => { const n = Number(value ?? ''); return (value && n >= 0 ? n : standard) * 1024 * 1024; };
+
 export const config = {
   // Server Port & Host
   port: parseInt(process.env.PORT || '3000', 10),
@@ -52,6 +54,12 @@ export const config = {
 
   // Eigene Hintergründe der Startseite
   wallpapersDir: path.resolve(process.env.DATA_DIR || path.join(rootDir, 'data'), 'waende'),
+
+  // Datensicherungen von /data (automatisch vor Updates, Zurückholen und Leeren)
+  backupAutoBytes: megabytes(process.env.BACKUP_AUTO_MAX_MB, 500), // eine automatische
+  backupMaxBytes: megabytes(process.env.BACKUP_MAX_MB, 2048), // eine von Hand
+  backupTotalBytes: megabytes(process.env.BACKUP_TOTAL_MB, 10240), // alle zusammen
+  backupKeepFreeBytes: megabytes(process.env.BACKUP_KEEP_FREE_MB, 2048), // so viel bleibt auf der Platte frei
 
   // Limits
   maxUploadSizeBytes: parseInt(process.env.MAX_UPLOAD_SIZE_MB || '250', 10) * 1024 * 1024 // 250 MB

@@ -4,6 +4,31 @@ import Docker from 'dockerode';
 import tar from 'tar-fs';
 import { config } from '../config.js';
 
+/** Dockerfile for an app that brings none. startFile = null: npm project, else the file for node. */
+function automaticDockerfile(startFile, port, options) {
+  const buildCmd = options.build ? `RUN ${options.build}\n` : '';
+  const install = startFile ? '' : ' && if [ -f package-lock.json ]; then npm ci; else npm install; fi';
+  const startCmd = options.start ? `CMD ["sh", "-c", "${options.start}"]` : startFile ? `CMD ["node", "${startFile}"]` : 'CMD ["npm", "start"]';
+  return `FROM node:22-alpine
+WORKDIR /app
+COPY . .
+RUN mkdir -p /app/data${install}
+${buildCmd}ENV PORT=${port}
+ENV NODE_ENV=production
+EXPOSE ${port}
+${startCmd}
+`;
+}
+
+/**
+ * True for a Dockerfile that buildAndRun wrote itself. It stays with the files of the app, so a changed copy
+ * of them has to leave it out: otherwise a new start command would never have any effect.
+ */
+export function isAutomaticDockerfile(text, options) {
+  const port = /^EXPOSE (\d+)$/m.exec(text)?.[1];
+  return !!port && [null, 'server.js', 'app.js'].some((file) => automaticDockerfile(file, port, options) === text);
+}
+
 class DockerService {
   constructor() {
     this.isAvailable = false;
@@ -58,35 +83,11 @@ class DockerService {
     // 1. Check if Dockerfile exists. If not, auto-generate standard Node.js Dockerfile
     const dockerfilePath = path.join(appDir, 'Dockerfile');
     if (!fs.existsSync(dockerfilePath)) {
-      const buildCmd = options.build ? `RUN ${options.build}\n` : '';
-      const startCmd = options.start ? `CMD ["sh", "-c", "${options.start}"]` : 'CMD ["npm", "start"]';
-
-      if (fs.existsSync(path.join(appDir, 'package.json'))) {
-        const generatedDockerfile = `FROM node:22-alpine
-WORKDIR /app
-COPY . .
-RUN mkdir -p /app/data && if [ -f package-lock.json ]; then npm ci; else npm install; fi
-${buildCmd}ENV PORT=${port}
-ENV NODE_ENV=production
-EXPOSE ${port}
-${startCmd}
-`;
-        fs.writeFileSync(dockerfilePath, generatedDockerfile, 'utf-8');
-        console.log(`[Docker] Automatisches Node.js Dockerfile für App ${appId} erstellt.`);
-      } else if (fs.existsSync(path.join(appDir, 'server.js')) || fs.existsSync(path.join(appDir, 'app.js'))) {
-        const startFile = fs.existsSync(path.join(appDir, 'server.js')) ? 'server.js' : 'app.js';
-        const singleStartCmd = options.start ? `CMD ["sh", "-c", "${options.start}"]` : `CMD ["node", "${startFile}"]`;
-        const generatedDockerfile = `FROM node:22-alpine
-WORKDIR /app
-COPY . .
-RUN mkdir -p /app/data
-${buildCmd}ENV PORT=${port}
-ENV NODE_ENV=production
-EXPOSE ${port}
-${singleStartCmd}
-`;
-        fs.writeFileSync(dockerfilePath, generatedDockerfile, 'utf-8');
-        console.log(`[Docker] Automatisches Single-File Node Dockerfile für App ${appId} erstellt.`);
+      const has = (name) => fs.existsSync(path.join(appDir, name));
+      const startFile = has('package.json') ? null : has('server.js') ? 'server.js' : has('app.js') ? 'app.js' : undefined;
+      if (startFile !== undefined) {
+        fs.writeFileSync(dockerfilePath, automaticDockerfile(startFile, port, options), 'utf-8');
+        console.log(`[Docker] Automatisches ${startFile ? 'Single-File Node' : 'Node.js'} Dockerfile für App ${appId} erstellt.`);
       } else {
         throw new Error('Kein Dockerfile oder package.json/server.js für interaktive App gefunden.');
       }

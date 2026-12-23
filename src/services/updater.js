@@ -15,6 +15,7 @@ import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
 import jwt from 'jsonwebtoken';
+import { warteAufTausche } from './datentausch.js';
 
 const run = promisify(execFile);
 const runShell = promisify(exec);
@@ -136,5 +137,6 @@ export async function pullAndInstall(requestedSha) {
 
 export function restartSoon() {
   console.log('[Updater] Neuer Code installiert – Neustart über systemd...');
-  setTimeout(() => process.exit(0), 1000);
+  // Eine App, deren Daten gerade getauscht werden, soll nicht angehalten zurückbleiben
+  setTimeout(() => warteAufTausche().finally(() => process.exit(0)), 1000);
 }

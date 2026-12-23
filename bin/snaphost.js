@@ -242,6 +242,7 @@ async function cmdDeploy(args, flags) {
 
   const formData = new FormData();
   formData.append('file', new Blob([buffer]), filename);
+  formData.append('source', path.resolve(args[0] || '.'));
 
   if (flags.slug) formData.append('slug', flags.slug);
   if (flags.ttl) formData.append('ttl', flags.ttl);
@@ -718,13 +719,14 @@ async function cmdData(args, flags) {
 async function cmdMcp(args, flags) {
   // stdout gehört ab hier dem MCP-Protokoll – Hinweise nur nach stderr.
   const { server, token } = resolveCredentials(flags);
-  const { createApiClient, createMcpServer, runStdio } = await import('../src/mcp.js');
+  const { createApiClient, createMcpServer, createRemote, runStdio } = await import('../src/mcp.js');
   if (!token) {
     console.error('[snaphost mcp] Warnung: Kein API-Token gefunden ("snaphost login" oder SNAPHOST_TOKEN). Tools werden mit 401 antworten.');
   }
-  const api = createApiClient(server, token ? { Authorization: `Bearer ${token}` } : {});
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
   runStdio(createMcpServer({
-    api,
+    api: createApiClient(server, headers),
+    remote: token ? createRemote(server, headers) : null,
     local: {
       pack: packTarget,
       extract: async (buffer, dir) => {

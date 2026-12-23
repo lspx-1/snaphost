@@ -9,7 +9,9 @@ import crypto from 'crypto';
 import { config } from '../config.js';
 import { db, safeEqual } from '../db.js';
 import { welcherBrowser, starteBrowser } from './chrome.js';
-import { nimmAuf, bereiteVor, holeIntern, appOrigin } from './aufnahme.js';
+import { nimmAuf, bereiteVor, holeIntern, appOrigin, grundText, FASSUNG } from './aufnahme.js';
+import { blicke, pruefeAuftrag, BlickFehler } from './blick.js';
+import { Plaetze } from '../utils/plaetze.js';
 
 const KOPF = 'x-snaphost-vorschau';
 const SCHLUESSEL = crypto.randomBytes(32).toString('hex'); // nur im Speicher, bei jedem Start neu
@@ -17,8 +19,12 @@ const INTERN = Symbol('intern');
 const NAMEN = { small: 'small.webp', large: 'large.webp', phone: 'phone.webp' };
 const MAX_JE_BROWSER = 25;
 
-// Jedes Chrome darf rund 1 GB nehmen: auf kleinen Servern lieber nacheinander
-const GLEICHZEITIG = Math.min(config.previewConcurrency, Math.max(1, Math.floor(os.totalmem() / 2.5e9)));
+// Jedes Chrome darf rund 1 GB nehmen und rechnet auch die Grafik selbst: auf kleinen Servern lieber nacheinander
+const GLEICHZEITIG = Math.min(config.previewConcurrency, Math.max(1, Math.floor(os.totalmem() / 2.5e9)), Math.max(1, Math.floor(os.availableParallelism() / 2)));
+const plaetze = new Plaetze(GLEICHZEITIG);
+// Blicke von Agenten: Cloudflare wartet höchstens 100 Sekunden auf eine Antwort
+const BLICK_WARTET_MS = 20000, BLICK_DAUERT_MS = 65000, MAX_BLICKE = 4;
+let blickeOffen = 0;
 
 const schlaf = (ms) => new Promise((ok) => { setTimeout(ok, ms).unref(); });
 const ordner = (id) => path.join(config.previewsDir, id);
@@ -60,8 +66,8 @@ async function lege(id, dateien) {
   bekannt.delete(id);
 }
 
-const merke = (id, state, { farbe, titel } = {}) => db.prepare('UPDATE apps SET preview_state = ?, preview_at = ?, preview_color = COALESCE(?, preview_color), page_title = COALESCE(?, page_title) WHERE id = ?')
-  .run(state, new Date().toISOString(), farbe || null, titel || null, id);
+const merke = (id, state, { farbe, titel, grund } = {}) => db.prepare('UPDATE apps SET preview_state = ?, preview_at = ?, preview_color = COALESCE(?, preview_color), page_title = COALESCE(?, page_title), preview_error = ?, preview_build = ? WHERE id = ?')
+  .run(state, new Date().toISOString(), farbe || null, titel || null, grund || null, FASSUNG, id);
 
 // ---------------------------------------------------------------- Warteschlange
 
@@ -102,7 +108,12 @@ async function arbeite() {
       const id = schlange.shift();
       if (!id) return;
       laufend.set(id, false);
+      // Der zweite Versuch bekommt den Rechner für sich allein, mehr Zeit und die halbe Auflösung
+      const nochmalAllein = versuche.has(id);
+      let frei = null;
       try {
+        if (nochmalAllein) await weg();
+        frei = await plaetze.nimm({ allein: nochmalAllein });
         const app = appVon(id);
         if (!aufnehmbar(app)) continue;
         if (!await erreichbar(app)) throw new Error('App antwortet nicht');
@@ -115,8 +126,8 @@ async function arbeite() {
         }
         zahl++;
         let schonDa = null;
-        const aufnahme = nimmAuf(browser, app, { [KOPF]: SCHLUESSEL }, async (b) => { await speichere(app, b); schonDa = { ...b, handy: null }; });
-        const b = await mitGrenze(aufnahme, config.previewTimeoutMs, 'dauert zu lange').catch((err) => {
+        const aufnahme = nimmAuf(browser, app, { [KOPF]: SCHLUESSEL }, async (b) => { await speichere(app, b); schonDa = { ...b, handy: null }; }, { sparsam: nochmalAllein });
+        const b = await mitGrenze(aufnahme, config.previewTimeoutMs * (nochmalAllein ? 2 : 1), 'dauert zu lange').catch((err) => {
           if (!schonDa) throw err;
           browser.unsauber = true; // nur das Handybild fehlt, das große steht schon
           return schonDa;
@@ -135,6 +146,7 @@ async function arbeite() {
           if (zuOft) { pausiere(err); return; }
         }
       } finally {
+        frei?.();
         const nochmal = laufend.get(id);
         laufend.delete(id);
         if (nochmal) previews.enqueue(id);
@@ -172,7 +184,7 @@ function misslungen(id, err) {
   const n = (versuche.get(id) || 0) + 1;
   versuche.set(id, n);
   console.warn(`[Vorschau] ${app.subdomain}: ${err.message}`);
-  merke(id, 'fehler'); // ein älteres Bild bleibt liegen und wird weiter gezeigt
+  merke(id, 'fehler', { grund: grundText(err.message) }); // ein älteres Bild bleibt liegen und wird weiter gezeigt
   if (n < 2) setTimeout(() => previews.enqueue(id, { hinten: true }), 60000).unref();
   else versuche.delete(id);
 }
@@ -181,11 +193,12 @@ function misslungen(id, err) {
 function fehlende() {
   const alt = new Date(Date.now() - 6 * 36e5).toISOString();
   return db.prepare(`
-    SELECT a.id, a.preview_state, a.preview_at, (SELECT MAX(d.created_at) FROM deployments d WHERE d.app_id = a.id) AS stand
+    SELECT a.id, a.preview_state, a.preview_at, a.preview_build, (SELECT MAX(d.created_at) FROM deployments d WHERE d.app_id = a.id) AS stand
     FROM apps a WHERE a.status = 'running' AND a.deleted_at IS NULL
     ORDER BY COALESCE(a.last_hit_at, a.created_at) DESC`).all()
     .filter((a) => !['ok', 'leer', 'fehler'].includes(a.preview_state) || !a.preview_at || (a.stand && a.stand > a.preview_at)
-      || (a.preview_state === 'fehler' && a.preview_at < alt) || (a.preview_state === 'ok' && !ablage(a.id).dateien.has('small.webp')))
+      || (a.preview_state === 'fehler' && (a.preview_at < alt || (a.preview_build || 1) < FASSUNG)) // neue Fassung: einmal neu versuchen
+      || (a.preview_state === 'ok' && !ablage(a.id).dateien.has('small.webp')))
     .map((a) => a.id);
 }
 
@@ -224,6 +237,44 @@ export const previews = {
     } catch (err) { console.warn('[Vorschau] Einreihen:', err.message); return false; }
   },
 
+  /**
+   * Ein Agent sieht sich eine laufende App jetzt an. Antwort: ein Ergebnis je Gerät (siehe blick.js).
+   * Hat Vorrang vor wartenden Vorschaubildern und wirft BlickFehler mit verständlichem Text.
+   */
+  async look(app, wunsch) {
+    const auftrag = pruefeAuftrag(app, wunsch);
+    if (!config.previewsEnabled || art === null) throw new BlickFehler('Auf diesem Server gibt es keinen Browser für Aufnahmen. Dafür braucht SnapHost Docker oder ein installiertes Chrome.', 503);
+    if (art === undefined) throw new BlickFehler('SnapHost ist gerade erst gestartet. Versuch es in ein paar Sekunden noch einmal.', 503);
+    if (blickeOffen >= MAX_BLICKE) throw new BlickFehler('Es laufen schon mehrere Aufnahmen. Versuch es gleich noch einmal.', 429);
+    blickeOffen++;
+    let frei = null, browser = null, vorbei = false;
+    const fertig = [];
+    try {
+      frei = await plaetze.nimm({ vor: true, frist: BLICK_WARTET_MS }).catch(() => { throw new BlickFehler('Gerade läuft noch eine schwere Aufnahme. Versuch es in einer Minute noch einmal.', 503); });
+      await mitGrenze((async () => {
+        let b;
+        try { b = await starteBrowser(art); } catch (err) { console.warn('[Blick]', err.message); throw new BlickFehler('Der Browser auf dem Server startet nicht. Versuch es in einer Minute noch einmal.', 503); }
+        if (vorbei) { await b.beende(); return; } // zu spät, niemand wartet mehr darauf
+        browser = b;
+        await bereiteVor(browser);
+        await blicke(browser, app, { [KOPF]: SCHLUESSEL }, auftrag, fertig);
+      })(), BLICK_DAUERT_MS, 'dauert zu lange');
+    } catch (err) {
+      if (!fertig.length) {
+        if (err instanceof BlickFehler) throw err;
+        console.warn(`[Blick] ${app.subdomain}: ${err.message}`);
+        throw new BlickFehler(`${grundText(err.message)} Versuch es in einer Minute noch einmal${auftrag.geraete.includes('pc') ? ', am besten nur mit device: "handy"' : ''}${app.type === 'docker' ? '. Was die App selbst meldet, zeigt get_logs' : ''}.`, 502);
+      }
+      fertig.push({ geraet: auftrag.geraete[fertig.length], fehler: err instanceof BlickFehler ? err.message : grundText(err.message) });
+    } finally {
+      vorbei = true;
+      blickeOffen--;
+      // Erst wenn der Browser wirklich weg ist, ist der Platz wieder frei. Die Antwort wartet darauf nicht.
+      Promise.resolve(browser?.beende()).catch((err) => console.warn('[Blick] Beenden:', err.message)).finally(() => frei?.());
+    }
+    return fertig;
+  },
+
   /** Bilder einer endgültig gelöschten App entfernen. Wirft nie. */
   async remove(appId) {
     if (!gueltig(appId)) return;
@@ -243,14 +294,16 @@ export const previews = {
     const e = ablage(app.id);
     const url = (n) => (e.dateien.has(NAMEN[n]) ? `/api/apps/${app.id}/preview/${n}?v=${e.v}` : null);
     const bild = { small: url('small'), large: url('large'), phone: url('phone') };
-    const state = ['ok', 'leer', 'fehler'].includes(app.preview_state) ? app.preview_state : 'offen';
+    const misslungen = app.preview_state === 'fehler';
+    // Misslingt eine neue Aufnahme, bleibt das alte Bild stehen, `error` sagt warum es nicht aktuell ist
+    const state = misslungen && bild.small ? 'ok' : ['ok', 'leer', 'fehler'].includes(app.preview_state) ? app.preview_state : 'offen';
     let icon = null;
     try { icon = typeof app.icon === 'string' ? JSON.parse(app.icon) : app.icon || null; } catch { /* unlesbar: wie keins */ }
     const eigenes = e.dateien.has('icon.webp'), seite = e.dateien.has('favicon.webp');
     if (icon?.kind === 'image' && !icon.url) icon = eigenes || seite ? { ...icon, url: `/api/apps/${app.id}/icon?v=${e.v}` } : null;
     if (!icon && seite) icon = { kind: 'image', url: `/api/apps/${app.id}/icon?v=${e.v}`, bg: e.bg || '#ffffff', auto: true };
     return {
-      preview: { state: state === 'ok' && !bild.small ? 'offen' : state, color: app.preview_color || null, ...bild, pending: laufend.has(app.id) || schlange.includes(app.id) },
+      preview: { state: state === 'ok' && !bild.small ? 'offen' : state, color: app.preview_color || null, ...bild, pending: laufend.has(app.id) || schlange.includes(app.id), ...(misslungen ? { error: app.preview_error || grundText('') } : {}) },
       icon
     };
   },
@@ -274,6 +327,9 @@ export const previews = {
     const n = name === 'icon' ? ['icon.webp', 'favicon.webp'].find((x) => dateien.has(x)) : Object.hasOwn(NAMEN, name) && dateien.has(NAMEN[name]) ? NAMEN[name] : null;
     return n ? path.join(ordner(appId), n) : null;
   },
+
+  /** ids aller Apps, die ein (neues) Bild brauchen */
+  missing: fehlende,
 
   status: () => ({ available: !!art, engine: art || null, queued: schlange.length, running: laufend.size })
 };

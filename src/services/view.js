@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { appDb } from '../db.js';
 import { dockerService } from './docker.js';
+import { gesundheit } from './gesundheit.js';
 import { library } from './library.js';
 import { previews } from './previews.js';
 
@@ -72,13 +73,14 @@ export function presentApp(app, { liveStatus = app.status, folderNames = library
 
   const {
     folder_id: folderId, page_title: pageTitle, size_bytes: sizeBytes,
-    preview_state, preview_at, preview_color, deleted_at, original_subdomain, expired_at, ...rest
+    preview_state, preview_at, preview_color, preview_error, preview_build, deleted_at, original_subdomain, expired_at, hand_placed, ...rest
   } = app;
   return {
     ...rest,
     password: forApiKey && app.password ? PASSWORD_MASK : app.password,
     url: formatAppUrl(app.subdomain),
     liveStatus,
+    problem: gesundheit.problem(app), // should be running but does not: { kind, reason, since }
     meta: parseJson(app.meta, {}),
     folderId: folderNames.has(folderId) ? folderId : null,
     folder: folderNames.get(folderId) || null,

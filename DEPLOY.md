@@ -118,7 +118,7 @@ curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/deploy" \
 - `index.html` muss im Stammverzeichnis der ZIP-Datei liegen.
 - Nur **relative Pfade** verwenden (z. B. `./app.js`, nicht `/app.js` mit absolutem Server-Pfad), da die Seite direkt unter der Subdomain ausgeliefert wird.
 - **Single-Page-Apps (SPA):** Bei Client-seitigem Routing (React Router, Vue Router) `"spa": true` in `deploy.json` setzen (oder per API übergeben). Dadurch leitet SnapHost alle 404-Pfade auf `index.html` weiter.
-- Wird automatisch gewählt, wenn weder `package.json` noch `Dockerfile` vorhanden sind.
+- Wird automatisch gewählt, wenn weder `package.json` noch `Dockerfile` noch ein Node-Server (z. B. `server.js`) vorhanden sind. Eine `app.js` für den Browser neben der `index.html` stört nicht.
 
 ### `node` / `docker` – Node.js Server, WebSockets & Multiplayer
 - `package.json` mit `"scripts": { "start": "node server.js" }` (oder `"start"` in `deploy.json`).
@@ -135,6 +135,7 @@ curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/deploy" \
   ```
 - Läuft isoliert in einem schnellen `node:22-alpine` Docker-Container.
 - Abhängigkeiten werden automatisch via `npm install` installiert.
+- **SQLite:** Datei nach `process.env.DATABASE_PATH` legen und `PRAGMA journal_mode = WAL` und `PRAGMA busy_timeout = 5000` setzen. Dann kann die App auch schreiben, während SnapHost ihre Daten sichert.
 - Für Projekte mit Build-Schritt (TypeScript, Vite) `"build": "npm run build"` in `deploy.json` definieren.
 
 ---
@@ -198,7 +199,14 @@ Als `{id}` kann sowohl die Subdomain (Slug) als auch die interne ID übergeben w
 | `GET` | `/api/apps` | Liste aller aktiven Anwendungen und deren Live-Status |
 | `GET` | `/api/home` | Alles für die Startseite in einer Antwort: Apps, Ordner, Papierkorb-Zahl, Info (mit ETag) |
 | `GET` | `/api/apps/{id}` | Detailinformationen, Metadaten und Status einer App |
-| `PATCH` | `/api/apps/{id}` | Einstellungen anpassen (Slug, Titel, TTL, Passwort, Port, Commands, Env, `folder`, `dock`, `icon`) |
+| `PATCH` | `/api/apps/{id}` | Einstellungen anpassen (Slug, Titel, TTL, Passwort, Port, Commands, Env, `folder`, `dock`, `icon`, `note`, `source`) |
+| `GET` | `/api/apps/{id}/files` | Dateien der veröffentlichten Version auflisten (`?folder=js&version=3`) |
+| `GET` | `/api/apps/{id}/files/content` | Textdatei lesen (`?path=index.html&from=1&to=200`), geheime Werte verdeckt |
+| `GET` | `/api/apps/{id}/files/search` | Text in allen Dateien suchen (`?text=punkte`) |
+| `POST` | `/api/apps/{id}/files/edit` | Mehrere Dateien ändern, alles oder nichts, eine neue Version: `{"edits": [{"path": "a.js", "old_text": "1", "new_text": "2"}], "expected_version": 3, "dry_run": true}` |
+| `GET` | `/api/apps/{id}/versions/diff` | Versionen vergleichen (`?from=1&to=2`, mit `with=andere-app` zwei Apps) |
+| `POST` | `/api/apps/{id}/copy` | Testkopie anlegen (`{}`), oder den Stand in eine vorhandene App bringen (`{"slug": "ziel"}`) |
+| `GET` `PATCH` | `/api/apps/{id}/env` | Namen der Umgebungsvariablen / ändern mit Neustart (`{"set": {"A": "1"}, "remove": ["B"]}`) |
 | `GET` | `/api/apps/{id}/logs` | Vollständige Logs (Build-Logs + Container stdout/stderr). Parameter `?tail=150` |
 | `POST` | `/api/apps/{id}/restart` | Container neu starten / statische Seite reaktivieren |
 | `POST` | `/api/apps/{id}/rebuild` | Docker-Container aus vorhandenen Dateien komplett neu bauen |
@@ -208,7 +216,13 @@ Als `{id}` kann sowohl die Subdomain (Slug) als auch die interne ID übergeben w
 | `GET` | `/api/apps/{id}/data` | Persistente Speicher-Übersicht, Dateien & SQLite-Tabellen abrufen |
 | `GET` | `/api/apps/{id}/data/table` | Datensätze einer SQLite-Tabelle lesen (`?table=name&limit=50`) |
 | `GET` | `/api/apps/{id}/data/download` | Alle persistenten Daten (/data) als ZIP herunterladen |
-| `DELETE` | `/api/apps/{id}/data` | Persistente Datenbank & Dateien leeren (Reset) |
+| `DELETE` | `/api/apps/{id}/data` | Persistente Datenbank & Dateien leeren (Reset). Der Stand davor bleibt als Sicherung, außer mit `?without_backup=1` |
+| `GET` `POST` | `/api/apps/{id}/backups` | Datensicherungen ansehen / jetzt eine anlegen (`{"note": "Vor dem Umbau"}`) |
+| `POST` | `/api/apps/{id}/backups/{sicherung}/restore` | Sicherung zurückholen. Die App startet neu, der jetzige Stand wird vorher gesichert |
+| `DELETE` | `/api/apps/{id}/backups/{sicherung}` | Eine Sicherung löschen |
+| `GET` | `/api/stats` und `/api/apps/{id}/stats` | Seitenaufrufe je Tag (`?days=30`) |
+| `GET` | `/api/apps/{id}/health` | Läuft die Server-App wirklich? `problem` mit Grund oder `null` |
+| `GET` | `/api/server/status` | Platz, Arbeitsspeicher, Docker, kaputte Apps, größte Speicherfresser, bald ablaufende |
 | `GET` | `/api/apps/{id}/deployments` | Versions-Historie mit Dateigrößen und Timestamps abrufen |
 | `DELETE` | `/api/apps/{id}` | In den Papierkorb legen. Mit `?permanent=1` endgültig löschen, inklusive Dateien und Daten |
 | `GET` `POST` | `/api/trash` | Papierkorb ansehen / mehrere Apps hineinlegen (`{"apps": ["a", "b"]}`) |
@@ -219,9 +233,16 @@ Als `{id}` kann sowohl die Subdomain (Slug) als auch die interne ID übergeben w
 | `POST` | `/api/organize` | Viele Apps auf einmal sortieren, alles oder nichts (siehe unten) |
 | `POST` | `/api/organize/undo` | Letzte Änderung zurücknehmen, mit `{"id": "lay_…"}` genau diese |
 | `GET` | `/api/organize/history` | Die letzten 50 Änderungen |
+| `GET` `PATCH` | `/api/sort-rules` | Dauerhafte Sortierregeln und Wünsche: `{"rules": [{"folder": "Spiele", "words": ["jam"]}], "wishes": "Tests nicht ins Dock"}` |
+| `POST` | `/api/sort-home` | Regeln auf lose Apps der Startseite anwenden (`{"dry_run": true}` zeigt es nur) |
+| `GET` `PATCH` | `/api/home-settings` | Aussehen der Startseite: `mode`, `background`, `tiles`, `dock`, `home`, `folders` |
+| `PATCH` | `/api/apps` | Eine Einstellung für mehrere Apps: `{"apps": ["a", "b"], "ttl": "30d"}` |
 | `GET` | `/api/cleanup` | Vorschläge für überflüssige Apps mit Gründen und Sicherheit. Löscht nichts |
 | `GET` | `/api/icons` | Namen der Zeichen für App-Symbole |
 | `GET` `POST` | `/api/apps/{id}/preview/{small,large,phone}` und `/api/apps/{id}/preview` | Vorschaubild abrufen / neu aufnehmen |
+| `POST` | `/api/apps/{id}/look` | App jetzt ansehen: `{"path": "/", "device": "beide", "steps": [{"tap": "Start"}]}`. Antwort: Bilder (WebP, base64), Status, Konsolenfehler, misslungene Anfragen |
+
+Bauen kann Minuten dauern. Mit `early=1` (Formularfeld bei `/api/deploy`, sonst `?early=1` bei `rebuild`, `rollback`, `restart`, Sicherungen und `DELETE …/data`) kommt nach 75 Sekunden die Antwort `"building": true`, der Bau läuft weiter und der Ausgang steht im `status` der App. Schlägt ein Bau fehl, nennt `hint` neben `error` die angelegte App und den nächsten Schritt.
 
 *(Hinweis: Alle Routen sind synonym auch unter `/api/sites/...` erreichbar).*
 

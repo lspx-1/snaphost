@@ -15,11 +15,12 @@ export function appDir(appId) {
 
 export const hasContent = (appId) => fs.existsSync(path.join(appDir(appId), 'content'));
 
-/** Total bytes and number of files below dir. Links are not followed. */
+/** Total bytes and number of files below dir. Links are not followed, a file with several names counts once. */
 export async function measure(dir) {
   let bytes = 0;
   let files = 0;
   const open = [dir];
+  const seen = new Set();
   while (open.length) {
     const current = open.pop();
     const entries = await fs.promises.readdir(current, { withFileTypes: true }).catch(() => []);
@@ -28,7 +29,8 @@ export async function measure(dir) {
       if (entry.isDirectory()) open.push(full);
       else if (entry.isFile()) {
         const stat = await fs.promises.stat(full).catch(() => null);
-        if (stat) {
+        const twice = stat?.nlink > 1 && seen.size === seen.add(`${stat.dev}:${stat.ino}`).size;
+        if (stat && !twice) {
           bytes += stat.size;
           files++;
         }

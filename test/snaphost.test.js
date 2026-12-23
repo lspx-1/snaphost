@@ -1,3 +1,4 @@
+import { isBuiltin } from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -482,8 +483,11 @@ describe('MCP über HTTP', () => {
     }
     for (const t of tools) assert.ok(t.description.length <= 2000, t.name);
     assert.ok(tools.find((t) => t.name === 'deploy').inputSchema.properties.folder);
-    const quelle = fs.readFileSync(new URL('../src/mcp.js', import.meta.url), 'utf8');
-    assert.deepEqual([...quelle.matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]).sort(), ['path', 'readline']);
+    // Läuft auch in der CLI: nur Node-Builtins, sonst nur die eigenen Werkzeugdateien
+    const importe = (datei) => [...fs.readFileSync(new URL(`../src/${datei}`, import.meta.url), 'utf8').matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]);
+    const dateien = fs.readdirSync(new URL('../src/mcp-tools/', import.meta.url));
+    assert.deepEqual(importe('mcp.js').sort(), [...dateien.map((d) => `./mcp-tools/${d}`), 'path', 'readline'].sort());
+    for (const d of dateien) for (const i of importe(`mcp-tools/${d}`)) assert.ok(isBuiltin(i), `${d}: ${i}`);
   });
 
   test('„sortier das mal und lösch das unnötige Zeug“ von Anfang bis Ende', async () => {

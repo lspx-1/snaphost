@@ -71,6 +71,9 @@ WEB2/
 │   │   ├── projekt.js, blaetter.js, projekt-einstellungen.js, symbolwahl.js
 │   │   ├── hochladen.js, zip.js, einstellungen.js, zugang.js, anmelden.js
 │   │   ├── wand.js, aussehen.js   # Hintergrund und Hell/Dunkel anzeigen, Reiter „Aussehen“ mit eigenen Bildern
+│   │   ├── sortieren.js  # Reiter „Sortieren“: Regeln, Wünsche, Vorschau
+│   │   ├── betrieb.js    # Kurve der Aufrufe, Sicherungen im Reiter „Daten“, Reiter „Server“
+│   │   ├── regeln.js     # passt ein Wort zu einem Namen? Benutzen Server und Oberfläche gemeinsam
 │   │   ├── blaettern.js           # Hintergründe im Vollbild hinter der echten Startseite durchblättern
 │   │   └── ebenen.js, teile.js, symbole.js, glyphs.js, api.js, werkzeug.js, qr.js
 │   └── setup-guide.html  # Interaktive Schritt-für-Schritt Einrichtungsanleitung
@@ -81,28 +84,51 @@ WEB2/
 │   ├── db.js             # SQLite Datenbankanbindung (node:sqlite DatabaseSync) & Migrationen
 │   ├── mcp.js            # MCP-Server: Tools für KI-Clients (stdio via `snaphost mcp`, HTTP via POST /mcp)
 │   │
+│   ├── mcp-tools/        # MCP-Werkzeuge je Thema: bauen, sehen, start (Startseite), betrieb. Nur Node-Builtins, laufen auch in der CLI
+│   │
 │   ├── routes/
 │   │   ├── api.js        # REST API (/api/deploy, /api/apps, /api/apps/:id/*)
 │   │   ├── wallpapers.js # Hintergründe: Liste, Wahl, eigene Bilder
+│   │   ├── bauen.js      # Dateien, Vergleich, Testkopien, Umgebungsvariablen
+│   │   ├── sehen.js      # Eine App jetzt ansehen (look_at_app)
+│   │   ├── start.js      # Sortierregeln, Aussehen der Startseite, mehrere Apps auf einmal
+│   │   ├── betrieb.js    # Besucherzahlen, Zustand, Datensicherungen
 │   │   └── auth.js       # Admin Authentifizierung & Session Cookies
 │   │
 │   ├── services/
 │   │   ├── deployer.js   # Orchestrator: ZIP entpacken, Slug-Wahl, Docker/Static Verzweigung
+│   │   ├── dateien.js    # Dateien einer App lesen, suchen, ändern; Pfadschutz, geheime Werte verdecken
+│   │   ├── kopie.js      # Testkopien (meta.copyOf) und Versionen vergleichen
+│   │   ├── umgebung.js   # Umgebungsvariablen ändern, Werte nie zeigen
+│   │   ├── vergleich.js  # Kurzer Textunterschied
 │   │   ├── docker.js     # Dockerode Wrapper: Dockerfile-Gen, Image-Build, Port-Mapping
 │   │   ├── proxy.js      # Reverse Proxy für HTTP & WebSockets zu Docker-Containern
 │   │   ├── static.js     # Statischer Dateiserver mit ETag, Range-Requests & SPA Fallback
 │   │   ├── library.js    # Ordner, Plätze, Dock, Symbole; organize mit Rückgängig, Ordnerwahl für neue Apps
+│   │   ├── sortregeln.js # Speicher der Sortierregeln (settings), folgt umbenannten und gelöschten Ordnern
+│   │   ├── sortieren.js  # Regeln ändern, Ordner für neue Apps, sort_home
+│   │   ├── startseite.js # Aussehen der Startseite in einem Schritt lesen und ändern
+│   │   ├── mehrere.js    # eine Einstellung für mehrere Apps
 │   │   ├── trash.js      # Papierkorb: hinein, zurück, endgültig löschen
 │   │   ├── cleanup.js    # Vorschläge, welche Apps überflüssig sind (löscht nie selbst)
 │   │   ├── storage.js    # App-Ordner, Speicherverbrauch, gespeicherte Daten
 │   │   ├── view.js       # Datenbankzeile → App-Objekt für API und Oberfläche, Live-Status aller Container
-│   │   ├── previews.js   # Vorschaubilder: Warteschlange, Ablage (mit chrome.js und aufnahme.js)
+│   │   ├── previews.js   # Vorschaubilder: Warteschlange, Ablage (mit chrome.js und aufnahme.js). Zweiter Versuch allein, länger, halbe Auflösung
+│   │   ├── blick.js      # look_at_app: eine App jetzt ansehen, mit festen Schritten, Konsole und Anfragen
 │   │   ├── wallpapers.js # Hintergründe: Wahl und Liste in settings, eigene Bilder in data/waende
+│   │   ├── besuche.js    # Seitenaufrufe je App und Tag, im Speicher gesammelt, jede Minute geschrieben
+│   │   ├── gesundheit.js # Sieht regelmäßig nach, ob laufende Server-Apps antworten. Greift nie ein
+│   │   ├── serverstatus.js # Überblick: Platz, Speicher, Docker, kaputte Apps
+│   │   ├── sicherung.js  # Datensicherungen anlegen, auflisten, Obergrenzen
+│   │   ├── datentausch.js # /data austauschen: Sicherung zurückholen, leeren, Reste eines Abbruchs aufräumen
 │   │   └── janitor.js    # Hintergrunddienst: Ablauf, Papierkorb leeren, Größen messen
 │   │
 │   ├── utils/
+│   │   ├── fehlerseite.js   # Seite für Besucher, wenn ein Projekt weg, abgelaufen, angehalten, im Bau oder kaputt ist
 │   │   ├── slug.js       # Subdomain-Generierung, Dateinamen-Extraktion & Kollisionsschutz
 │   │   ├── image.js      # Bildart und Maße aus dem Dateiinhalt (PNG, JPEG, WebP, AVIF)
+│   │   ├── plaetze.js    # Wie viele Browser gleichzeitig laufen, mit Vorrang und „allein“
+│   │   ├── warten.js     # Antwort „wird noch gebaut“, bevor Cloudflare abbricht
 │   │   └── lock.js       # Langsame Arbeiten an einer App streng nacheinander
 │   │
 │   └── scripts/
@@ -155,6 +181,7 @@ WEB2/
 ### F. Ordner, Sortieren und Rückgängig
 * Tabelle `folders` und die Spalten `folder_id`, `position`, `dock`, `icon` in `apps`. Kleinere `position` steht weiter vorne, Zwischenwerte sind erlaubt.
 * Jede Änderung läuft in `library.js` durch eine Transaktion: Stand vorher lesen, ändern, Unterschied als Eintrag in `layout_snapshots` speichern (die letzten 50).
+* **Sortierregeln**: Eine neue App ohne angegebenen Ordner folgt zuerst den Regeln, dann verwandten Apps. `apps.hand_placed` merkt sich, was jemand absichtlich hingelegt hat (vom Nutzer gezogen oder aus einem Ordner geholt). Regeln fassen diese Apps, Ordner und Dock nie an. Löscht der Nutzer einen Ordner, ruht dessen Regel.
 * Rückgängig dreht nur zurück, was die Änderung gemacht hat und was seitdem niemand noch einmal geändert hat. Neue Apps, spätere Umzüge und neue Namen überleben. Rückgängig vom Rückgängig stellt die Änderung wieder her.
 * Neue Apps: angegebener Ordner, sonst der Ordner mit den meisten Apps mit gleichem Namensanfang (`halfkey-stellar` zu `halfkey`), sonst vorne auf der Startseite. Allgemeine Anfänge wie `test-` und Zufallsnamen zählen nicht. Updates ändern den Ordner nie.
 
@@ -169,10 +196,30 @@ WEB2/
 * Jede Version merkt sich ihre Art (`deployments.type`). Ein Rollback stellt sie mit zurück, sonst läge der Quellcode einer Server-App offen im Netz.
 * Steht ein Name online und im Papierkorb, verlangt endgültiges Löschen die App-ID.
 
-### H. Passwörter und Agenten
+### H. Bauen über den MCP
+* `edit_files` und `from_app` gehen durch `updateExistingApp` mit `fill(ordner, app)` statt eines Uploads: gleiche Sperre, gleicher Tausch, gleiches Rollback. Aus `deploy.json` zählt dabei nur, was sich gegenüber der laufenden Version geändert hat. Die Art der App bleibt.
+* **Art erkennen** (`detectType`, `typeOfUpdate` in `deployer.js`): Dockerfile, `package.json` oder `server.js` heißt Server. Eine `app.js` neben einer `index.html` zählt nur dann als Server, wenn sie nach Node aussieht. Beim Update bleibt eine von Hand gewählte Art, außer es kommt neu ein Dockerfile oder eine `server.js` dazu.
+* Unveränderte Dateien teilen sich die Versionen per Hardlink. Deshalb nie in eine vorhandene Datei unter `content/` hineinschreiben, immer löschen und neu anlegen.
+* Ein von SnapHost erzeugtes Dockerfile wird dabei neu erzeugt, ein eigenes bleibt.
+* Dauert ein Bau länger als 75 Sekunden, antwortet die Schnittstelle „wird noch gebaut“ (Cloudflare bricht nach 100 Sekunden ab, `src/utils/warten.js`, `BUILD_WAIT_MS`). `deploy`, `rebuild`, `rollback`, `restart` und die Arbeit an Daten (Sicherung anlegen, zurückholen, leeren) tun das nur mit `early=1`, das der MCP mitschickt. Alle anderen warten wie bisher auf das Ende.
+* `deploy` nennt unter `nextStep`, was danach kommt: ansehen, und eine lose neue App einsortieren.
+* Unbekannte Angaben lehnt der MCP bei ändernden Werkzeugen ab (`checkedArgs`), sonst würde ein vertipptes `dry_run` wirklich ändern. `dryRun` und `dry_run` gelten gleich. Neue Parameter immer mit Unterstrich.
+* `snaphost mcp` holt Werkzeuge und Anleitung beim Start von `/mcp` (`createRemote` in `mcp.js`).
+
+### I. Passwörter und Agenten
 * Antworten an API-Schlüssel enthalten statt des Seitenpassworts nur `(gesetzt)`. Das Klartextpasswort sieht nur die angemeldete Oberfläche. Kommt `(gesetzt)` bei einem Update zurück, bleibt das Passwort, wie es ist.
 
 ---
+
+### J. Besucherzahlen, Zustand, Datensicherungen
+* **Besucherzahlen** (`visits_daily`): nur Zahl je App und Tag, nichts über den Besucher. Gezählt wird, was der Browser als Seite lädt (`sec-fetch-dest`), keine Dateien, Bots, Vorschau oder Prüfungen. Nach 370 Tagen gelöscht. `STATS_FLUSH_MS`, `STATS_TIMEZONE`.
+* **Zustand** steht nur im Speicher, `problem` am App-Objekt. Erst nach mehreren Fehlschlägen gilt eine App als kaputt (abgestürzt 2, stumm 3). Jede Antwort unter 500 zählt als gesund. `HEALTH_INTERVAL_MS` (2 Min.), `HEALTH_RETRY_MS`, `HEALTH_TIMEOUT_MS`.
+* **Sicherungen** liegen in `apps/<id>/sicherungen/<sich_…>/{data,info.json}`, gehen also mit in den Papierkorb und beim endgültigen Löschen mit weg. SQLite wird über SQLite kopiert (auch mitten im Betrieb, mit WAL), der Rest als Datei mit Eigentümer und Rechten.
+* Von selbst vor Update, Rollback, Leeren und Zurückholen. Behalten werden 5 automatische und 10 eigene je App. Für Platz fallen nur ältere automatische weg, nie die neueste einer App, nie eigene. Geht die Sicherung vor einem Update nicht, läuft es trotzdem und `hint` sagt es. Leeren bricht dann ab.
+* Grenzen: `BACKUP_AUTO_MAX_MB` (500), `BACKUP_MAX_MB` (2048), `BACKUP_TOTAL_MB` (10240), `BACKUP_KEEP_FREE_MB` (2048). Eine automatische darf höchstens `BACKUP_AUTO_MAX_MS` (40 Sek.) dauern, damit ein Update nicht hängt.
+* Datenbanken bis 200 MB oder mit WAL werden am Stück kopiert, größere in Schritten. Ohne WAL kann die App in diesem Moment (Bruchteile einer Sekunde bis etwa 2 Sekunden) nicht schreiben. Der Rat für Apps steht in `DEPLOY.md`: WAL und `busy_timeout` einschalten.
+* **Zurückholen**: erst fertig danebenlegen, Container anhalten, Ordner per Umbenennen tauschen, starten, `RESTORE_WATCH_MS` (6 Sek.) zusehen. Stürzt die App ab, kommt der alte Stand zurück. `.neu-*` und `.tausch-*` sind Zwischenstände, `raeumeAuf()` bringt sie beim Start in Ordnung. Nie von Hand löschen: in `.tausch-*` kann der einzige Stand liegen. `.angehalten` heißt, die App steht nur für den Tausch. Endet SnapHost mittendrin, startet `starteWieder()` sie beim nächsten Start. Ein Selbst-Update wartet bis zu 60 Sekunden auf laufende Tausche.
+* Eine ältere Fassung von SnapHost startet mit dieser Datenbank und lässt die Ordner `sicherungen/` einfach liegen.
 
 ## 4. Häufige Arbeitsbefehle für Entwicklung & Wartung
 

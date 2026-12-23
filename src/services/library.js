@@ -3,6 +3,7 @@ import { db, appDb, tx } from '../db.js';
 import { HttpError } from '../utils/errors.js';
 import { isRandomSlug } from '../utils/slug.js';
 import { GLYPHS } from '../../public/js/glyphs.js';
+import { sortRules } from './sortregeln.js';
 
 /**
  * The library: folders, places, dock and icons of the apps.
@@ -24,7 +25,7 @@ const q = {
   deleteFolder: db.prepare(`DELETE FROM folders WHERE id = ?`),
   lastFolder: db.prepare(`SELECT MAX(position) AS p FROM folders`),
   counts: db.prepare(`SELECT folder_id, COUNT(*) AS n FROM apps WHERE deleted_at IS NULL AND folder_id IS NOT NULL GROUP BY folder_id`),
-  layout: db.prepare(`SELECT id, subdomain, title, folder_id, position, dock, icon FROM apps WHERE deleted_at IS NULL`),
+  layout: db.prepare(`SELECT id, subdomain, title, folder_id, position, dock, icon, hand_placed FROM apps WHERE deleted_at IS NULL`),
   // "IS" also matches NULL (home screen)
   range: db.prepare(`SELECT MIN(position) AS first, MAX(position) AS last FROM apps WHERE deleted_at IS NULL AND folder_id IS ?`),
   emptyOut: db.prepare(`UPDATE apps SET folder_id = NULL, position = ? WHERE id = ?`),
@@ -184,6 +185,7 @@ function createFolder(value, position) {
   if (q.folders.all().length >= MAX_FOLDERS) throw new HttpError(400, `Mehr als ${MAX_FOLDERS} Ordner gehen nicht.`);
   const id = newId('ord_');
   q.insertFolder.run(id, name, folderKey(name), position ?? (q.lastFolder.get().p ?? -1) + 1, new Date().toISOString());
+  sortRules.folderGone(name, false);
   return q.folderById.get(id);
 }
 
@@ -192,6 +194,7 @@ function renameFolder(folder, value) {
   const other = q.folderByKey.get(folderKey(name));
   if (other && other.id !== folder.id) throw new HttpError(409, `Den Ordner „${other.name}“ gibt es schon.`);
   q.renameFolder.run(name, folderKey(name), folder.id);
+  sortRules.folderRenamed(folder.name, name);
 }
 
 /** Folder by id or name, or null. */
@@ -232,6 +235,13 @@ export const library = {
     return q.folders.all().map((f) => formatFolder(f, counts.get(f.id) || 0));
   },
 
+  /** Name of an existing folder for a name or id, else the checked name for a new one. */
+  folderNameFor(ref) {
+    return findFolder(ref)?.name || cleanFolderName(ref);
+  },
+
+  findFolder,
+
   folderNames() {
     return new Map(q.folders.all().map((f) => [f.id, f.name]));
   },
@@ -258,6 +268,7 @@ export const library = {
       if (!folder) throw new HttpError(404, 'Den Ordner gibt es nicht.');
       const moved = q.inFolder.all(id).length;
       dissolveFolder(folder);
+      sortRules.folderGone(folder.name, true);
       return { name: folder.name, moved };
     });
     return { ...result, undoId };
@@ -265,8 +276,10 @@ export const library = {
 
   /**
    * Sort many apps at once. Collects all mistakes and changes nothing if there is one.
+   * byHand: the user did it in the interface. hand_placed marks apps that lie where they are on purpose
+   * (dragged by the user, or taken out of a folder by anyone): the sorting rules leave them alone.
    */
-  organize({ folders = [], moves = [], removeEmptyFolders = false, reason, dryRun = false } = {}) {
+  organize({ folders = [], moves = [], removeEmptyFolders = false, reason, dryRun = false } = {}, { byHand = false } = {}) {
     if (!Array.isArray(folders) || !Array.isArray(moves)) throw new HttpError(400, '"folders" und "moves" müssen Listen sein.');
     if (folders.length > MAX_FOLDERS || moves.length > MAX_MOVES) throw new HttpError(400, `Höchstens ${MAX_FOLDERS} Ordner und ${MAX_MOVES} Apps auf einmal.`);
     if (!folders.length && !moves.length && !asBool(removeEmptyFolders)) throw new HttpError(400, 'Nichts zu tun: "folders" oder "moves" fehlt.');
@@ -316,7 +329,8 @@ export const library = {
             if (target !== app.folder_id) {
               updates.folder_id = target;
               updates.position = (q.range.get(target).last ?? -1) + 1;
-            }
+              updates.hand_placed = byHand || !target;
+            } else if (byHand && move.position !== undefined && move.position !== null) updates.hand_placed = true;
           }
           if (move.position !== undefined && move.position !== null) updates.position = cleanPosition(move.position);
           if (move.dock !== undefined && move.dock !== null) {
@@ -369,8 +383,12 @@ export const library = {
           const sameName = q.folderByKey.get(folderKey(was.name));
           if (sameName) alias.set(fid, sameName.id);
           else q.insertFolder.run(fid, was.name, folderKey(was.name), was.position, was.created_at);
+          sortRules.folderGone(was.name, false);
         } else if (was && now && current) {
-          if (current.name === now.name && !this._nameTaken(was.name, fid)) q.renameFolder.run(was.name, folderKey(was.name), fid);
+          if (current.name === now.name && !this._nameTaken(was.name, fid)) {
+            q.renameFolder.run(was.name, folderKey(was.name), fid);
+            sortRules.folderRenamed(now.name, was.name);
+          }
           if (current.position === now.position) q.placeFolder.run(was.position, fid);
         }
       }
@@ -387,6 +405,7 @@ export const library = {
         if (app.dock === now.dock) updates.dock = was.dock;
         if (app.title === now.title) updates.title = was.title;
         if (app.icon === now.icon) updates.icon = was.icon;
+        if (app.hand_placed === now.hand_placed) updates.hand_placed = was.hand_placed;
         appDb.updateApp(appId, updates);
       }
 
@@ -418,15 +437,25 @@ export const library = {
   },
 
   /**
-   * Place for a new app. An explicit folder wins (created if missing), otherwise the folder
-   * where most apps with the same name start live (halfkey-stellar → folder of halfkey),
-   * otherwise the front of the home screen.
+   * Place for a new app. An explicit folder wins (created if missing), otherwise the folder of the sorting
+   * rule that fits (ruleFolder), otherwise the folder where most apps with the same name start live
+   * (halfkey-stellar → folder of halfkey), otherwise the front of the home screen.
    */
-  placeNewApp(subdomain, folderRef) {
+  placeNewApp(subdomain, folderRef, ruleFolder = null) {
     let folderId = null;
     if (folderRef !== undefined && folderRef !== null && folderRef !== '') folderId = ensureFolder(folderRef)?.id || null;
-    else folderId = this.relatedFolder(subdomain);
+    else folderId = this.folderForRule(ruleFolder) || this.relatedFolder(subdomain);
     return { folder_id: folderId, position: (q.range.get(folderId).first ?? 1) - 1 };
+  },
+
+  /** Id of the folder a rule names, created if missing. A rule never makes an upload fail. */
+  folderForRule(name) {
+    try {
+      return name ? ensureFolder(name)?.id || null : null;
+    } catch (err) {
+      console.warn('[Sortieren] Regel übersprungen:', err.message);
+      return null;
+    }
   },
 
   relatedFolder(subdomain) {

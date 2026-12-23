@@ -141,6 +141,7 @@ SnapHost stellt für jeden Docker- bzw. Node.js-Container automatisch ein persis
 
   const dbPath = process.env.DATABASE_PATH || path.join(process.cwd(), 'data', 'app.db');
   const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL'); // so stört eine Sicherung das Schreiben nicht
 
   // Tabellen anlegen (bleiben dauerhaft erhalten):
   db.exec(`
@@ -152,6 +153,7 @@ SnapHost stellt für jeden Docker- bzw. Node.js-Container automatisch ein persis
     )
   `);
   ```
+- **Schreiben während einer Sicherung:** SnapHost sichert die Daten vor jedem Update. Mit WAL (oben) schreibt die App dabei weiter. Mit `node:sqlite` zusätzlich `db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000')`, `better-sqlite3` wartet schon von selbst 5 Sekunden.
 - **Live-Inspektion:** Die Tabellen und Zeilen können direkt im WebUI-Inspector unter dem Tab **"Speicher & DB"** oder per Terminal (`npx snaphost data <slug>`) eingesehen werden.
 
 ---
@@ -207,6 +209,8 @@ claude mcp remove snaphost -s user
 }
 ```
 
+Neue Werkzeuge kommen ohne Neuinstallation an: Beim Start holt `snaphost mcp` Werkzeugliste und Anleitung vom Server. Lokal bleiben nur `deploy` mit `path` und `pull_source`. Ist der Server nicht erreichbar, gelten nach 3 Sekunden die eingebauten Werkzeuge.
+
 ### B. Remote (ohne lokale Installation)
 Der Server bietet `POST https://DEINE_SNAPHOST_DOMAIN/mcp` (Streamable HTTP). Authentifizierung per API-Key. Dateien werden hier als Inhalt übergeben (`files` / `html`), lokale Pfade gehen nicht.
 
@@ -223,20 +227,32 @@ claude mcp add snaphost -s user --transport http https://DEINE_SNAPHOST_DOMAIN/m
 > claude.ai im Browser unterstützt bei eigenen Connectoren nur OAuth – dafür ist der Remote-Endpunkt (noch) nicht ausgelegt.
 
 ### Sortieren und aufräumen lassen
-Sag deinem Agenten einfach: „Sortier das mal und lösch das unnötige Zeug.“ Er sortiert alles in einem Schritt (mit `undo_organize` umkehrbar), nennt dir die überflüssigen Apps mit Gründen und legt sie erst nach deinem Ja in den Papierkorb.
+Sag deinem Agenten einfach: „Sortier das mal und lösch das unnötige Zeug.“ Er sortiert alles in einem Schritt (mit `undo_organize` umkehrbar), nennt dir die überflüssigen Apps mit Gründen und legt sie erst nach deinem Ja in den Papierkorb. „Jam-Spiele ab jetzt immer nach Spiele“ merkt er sich als Regel, neue Projekte landen dann schon beim Hochladen dort.
 
 ### Verfügbare Tools
 | Tool | Zweck |
 | --- | --- |
-| `deploy` | Projekt hochladen (`path` nur lokal, `files`, `html`), gibt die URL zurück. Bestehender `slug` → Update |
-| `list_apps`, `get_app` | Übersicht, Details & Versionsverlauf |
+| `deploy` | Projekt hochladen (`path` nur lokal, `files`, `html`), gibt die URL zurück. Bestehender `slug` → Update. Mit `from_app` Testkopie anlegen oder deren Stand zurückbringen |
+| `list_files`, `read_file`, `search_files` | Dateien einer veröffentlichten App ansehen, auch vom Handy aus |
+| `edit_files` | Mehrere Dateien direkt ändern, ergibt eine neue Version (`dry_run` zeigt nur den Unterschied) |
+| `diff_versions` | Zwei Versionen oder zwei Apps vergleichen |
+| `set_env` | Umgebungsvariablen setzen oder löschen (startet neu). Die Namen zeigt `get_app`, Werte nie |
+| `list_apps`, `get_app` | Übersicht, Details mit Notiz, Umgebung (nur Namen) und Versionsverlauf |
 | `get_logs` | Build-/Container-Logs (erste Anlaufstelle bei Fehlern) |
-| `update_app` | Subdomain, TTL, Titel, Passwort, SPA, Ordner ändern |
-| `list_folders`, `organize_apps`, `undo_organize` | Startbildschirm ansehen, viele Apps in einem Schritt sortieren, zurücknehmen |
+| `look_at_app` | App ansehen: Bild (PC, Handy), Status, Ladezeit, Konsolenfehler, misslungene Anfragen, Überbreite. Mit `steps` vorher tippen, scrollen, ausfüllen |
+| `update_app` | Subdomain, TTL, Titel, Passwort, SPA, Ordner, Notiz ändern |
+| `list_folders`, `organize_apps`, `undo_organize` | Startbildschirm mit Regeln und Wünschen ansehen, viele Apps in einem Schritt sortieren, zurücknehmen |
+| `set_sort_rules` | Dauerhafte Sortierregeln (Ordner und Wörter) und Wünsche in Worten ändern |
+| `sort_home` | Regeln auf alles anwenden, was ohne Ordner auf der Startseite liegt. Nennt, was übrig bleibt |
+| `get_home_settings`, `customize_home` | Hintergrund, Hell oder Dunkel, Dock, Reihenfolge und Kacheln der Startseite |
+| `update_apps` | Laufzeit, Ordner oder Passwort für mehrere Apps auf einmal, mit Ergebnis je App |
 | `find_cleanup_candidates` | Überflüssige Apps mit Gründen vorschlagen (löscht nichts) |
 | `trash_apps`, `list_trash`, `restore_apps` | Papierkorb: hineinlegen, ansehen, zurückholen |
 | `list_icons`, `refresh_preview` | Zeichen für Symbole, Vorschaubild neu aufnehmen |
 | `restart_app`, `stop_app`, `rebuild_app`, `rollback_app` | Lifecycle |
 | `get_data`, `query_table`, `reset_data` | Persistentes `/data`-Volume & SQLite |
+| `backup_data`, `list_backups`, `restore_backup` | Datensicherungen anlegen, ansehen, zurückholen. Vor Update, Rollback, Leeren und Zurückholen sichert SnapHost von selbst |
+| `get_stats` | Seitenaufrufe je Tag, für eine App oder alle |
+| `server_status` | Wie es dem Server geht: Platz, Speicher, kaputte Apps mit Grund, bald ablaufende |
 | `delete_app` | In den Papierkorb legen, nur mit `permanent: true` endgültig löschen |
 | `pull_source` | Quellcode herunterladen & entpacken (nur lokal) |

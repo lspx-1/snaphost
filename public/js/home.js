@@ -60,6 +60,7 @@ function ordnerKachel(id, name) {
 
 let schauNr = 0;
 const schau = () => {
+  if (daten.tiles.recent === false) return []; // in den Einstellungen ausgeschaltet
   const l = daten.apps.filter(online).sort((a, b) => zeit(b.last_hit_at) - zeit(a.last_hit_at) || zeit(b.created_at) - zeit(a.created_at));
   const m = l.filter(hatBild); return (m.length >= 2 || l.length === m.length ? m : [...m, ...l.filter(a => !hatBild(a))]).slice(0, 4);
 };
@@ -85,7 +86,7 @@ function schaerfen(vb, a) {
 }
 export function blaettern() { schauNr++; schauStand(); }
 
-const bald = () => daten.apps.filter(a => online(a) && zeit(a.expires_at) > jetzt() && zeit(a.expires_at) - jetzt() < 7 * TAG).sort((a, b) => zeit(a.expires_at) - zeit(b.expires_at)).slice(0, 2);
+const bald = () => daten.tiles.expiring === false ? [] : daten.apps.filter(a => online(a) && zeit(a.expires_at) > jetzt() && zeit(a.expires_at) - jetzt() < 7 * TAG).sort((a, b) => zeit(a.expires_at) - zeit(b.expires_at)).slice(0, 2);
 const baldKachel = l => `<div class="gross"><div class="platte bald">${l.map(a => `<div><button type="button" class="app-z" data-app="${esc(a.id)}" aria-label="${esc(kurz(a))} ansehen">${huelle(a)}</button><span style="min-width:0"><strong>${esc(kurz(a))}</strong><small>${frist(a)}</small></span><button type="button" class="behalten" data-behalten="${esc(a.id)}" aria-label="${esc(kurz(a))} behalten">Behalten</button></div>`).join('')}</div><span class="n">Läuft bald ab</span></div>`;
 export function behalte(a) {
   const alt = { expires_at: a.expires_at, ttl: a.ttl }, pfad = '/api/apps/' + encodeURIComponent(a.id);

@@ -21,7 +21,8 @@ const reihe = (a, imDockTeil) => imDockTeil ? imDock() : ordner(a.folderId) && o
 export function schiebe(a, richtung, imDockTeil) {
   if (abgelaufen(a)) return;
   const l = reihe(a, imDockTeil), i = l.indexOf(a), j = i + richtung; if (i < 0 || j < 0 || j >= l.length) return;
-  ordne({ moves: setzeAn(l, [a], richtung > 0 ? j + 1 : j) }, kurz(a) + ' verschoben');
+  const selbst = !imDockTeil && !a.dock && !ordner(a.folderId) ? { folder: null } : {}; // zählt wie Ziehen: Sortierregeln lassen die App dann hier
+  ordne({ moves: setzeAn(l, [a], richtung > 0 ? j + 1 : j, selbst) }, kurz(a) + ' verschoben');
 }
 export async function benenneUm(a) {
   const n = await eingabe({ titel: 'Umbenennen', wert: a.title || a.subdomain, label: 'Name' });

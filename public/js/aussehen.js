@@ -1,7 +1,8 @@
 // Reiter „Aussehen“: Hintergrund für Hell und Dunkel aussuchen, eigene Bilder hochladen, abdunkeln, löschen.
-import { q, qa, esc, zeichen, ruf, sende, melde, frage, wahl } from './werkzeug.js';
+import { q, qa, esc, zeichen, ruf, sende, melde, frage, wahl, schalter } from './werkzeug.js';
 import { dunkel, jetzt, waehle, zeigDim, zeigSeite, uebernimm, vorholen } from './wand.js';
-import { lade } from './zustand.js';
+import { daten, lade, optimistisch } from './zustand.js';
+import { aendere } from './api.js';
 
 const GRUPPEN = [['oled', 'OLED', 'echtes Schwarz, nur im dunklen Modus'], ['snow', 'Schnee', ''], ['own', 'Deine Bilder', '']];
 let liste = null, grenzen = { own: 20, bytes: 25 * 1024 * 1024 };
@@ -48,7 +49,8 @@ async function bereite(datei) {
 export function aussehen(b, l) {
   b.innerHTML = `<h3>Aussehen</h3><p class="hin oben0">Hell und Dunkel haben je einen eigenen Hintergrund. Deine Wahl gilt am PC und auf dem Handy.</p>
     <div class="au-k">${wahl('au-seite', [['hell', 'Hell'], ['dunkel', 'Dunkel']], seite(), 'Hell oder dunkel')}<button type="button" class="kn klein fest" data-voll>${zeichen('schirm')} Im Vollbild durchblättern</button><button type="button" class="kn klein" data-neu>${zeichen('bild')} Eigenes Bild</button></div>
-    <input type="file" id="au-datei" accept="image/png,image/jpeg,image/webp,image/avif" multiple hidden><div id="au-l" class="stapel"></div><p class="hin au-q"><a href="/bilder/quellen.html" target="_blank" rel="noopener">Bildquellen</a></p>`;
+    <input type="file" id="au-datei" accept="image/png,image/jpeg,image/webp,image/avif" multiple hidden>
+    <section class="au-g" aria-label="Kacheln auf der Startseite"><h4>Kacheln auf der Startseite</h4><div class="au-s">${schalter('au-recent', true, 'Zuletzt besucht')}${schalter('au-expiring', true, 'Läuft bald ab')}</div></section><div id="au-l" class="stapel"></div><p class="hin au-q"><a href="/bilder/quellen.html" target="_blank" rel="noopener">Bildquellen</a></p>`;
   qa('[name=au-seite]', b).forEach(x => { x.nextElementSibling.insertAdjacentHTML('afterbegin', zeichen(x.value === 'hell' ? 'sonne' : 'mond')); });
   const kasten = q('#au-l', b), wahlFeld = q('#au-datei', b); let laeuft = [];
 
@@ -57,6 +59,7 @@ export function aussehen(b, l) {
     return `<div class="wk"><button type="button" data-w="${esc(w.id)}" aria-pressed="${an}"><span class="wk-b"${w.color ? ` style="--f:${esc(w.color)}"` : ''}>${w.thumb ? `<img src="${esc(w.thumb)}" alt="" loading="lazy" decoding="async" draggable="false">` : ''}${an ? `<span class="wk-m">${zeichen('haken')}</span>` : andere ? `<span class="wk-m andere" title="${dunkel() ? 'Im hellen Modus' : 'Im dunklen Modus'}">${zeichen(dunkel() ? 'sonne' : 'mond')}</span>` : ''}</span><span class="wk-n">${esc(w.name)}</span></button>${w.kind === 'own' ? `<button type="button" class="wk-x" data-weg="${esc(w.id)}" aria-label="${esc(w.name)} löschen">${zeichen('eimer')}</button>` : ''}</div>`;
   };
   const mal = () => {
+    for (const k of ['recent', 'expiring']) q('#au-' + k, b).checked = daten.tiles?.[k] !== false;
     if (!liste || !b.isConnected || q('#au-dim:active', b)) return; // nicht unter dem Finger am Regler neu zeichnen
     const k = document.activeElement, fokus = k?.dataset?.w, amRegler = k?.id === 'au-dim', w = jetzt(), dim = w.dim || 0;
     const html = GRUPPEN.map(([k, titel, dazu]) => {
@@ -102,6 +105,8 @@ export function aussehen(b, l) {
   });
   b.addEventListener('input', e => { if (e.target.id === 'au-dim') { e.stopPropagation(); zeigDim(+e.target.value); q('.au-d output', b).textContent = e.target.value + ' %'; } });
   b.addEventListener('change', e => {
+    const kachelArt = /^au-(recent|expiring)$/.exec(e.target.id)?.[1], an = e.target.checked;
+    if (kachelArt) optimistisch(() => { daten.tiles = { ...daten.tiles, [kachelArt]: an }; }, () => aendere('/api/home-settings', { tiles: { [kachelArt]: an } })).catch(() => {});
     if (e.target.name === 'au-seite') { zeigSeite(e.target.value); mal(); }
     if (e.target.id === 'au-dim') { const n = +e.target.value, w = liste.find(x => x.id === jetzt().id) || jetzt(); w.dims = { ...w.dims, [seite()]: n }; waehle(seite(), w, n); }
     if (e.target === wahlFeld) { hochladen([...wahlFeld.files]); wahlFeld.value = ''; }

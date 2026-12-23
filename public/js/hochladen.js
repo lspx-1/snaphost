@@ -6,6 +6,7 @@
 import { oeffne, schliesse } from './ebenen.js';
 import { app as finde, daten, lade, ordne, ordner as findeOrdner, woText } from './zustand.js';
 import { abgelaufen, mb } from './teile.js';
+import { passendeRegel } from './regeln.js';
 import { huelle, symbol, schriftAuf, kuerzel } from './symbole.js';
 import { q, qa, esc, zeichen, sende, kurz, host, melde, ruhig, wahl, schalter, eingabe, zuSlug, slugFehler, istFrei, LAUFZEITEN } from './werkzeug.js';
 import { ordnerWahl } from './projekt-einstellungen.js';
@@ -16,8 +17,9 @@ import { zeigProjekt, ursprungVon } from './projekt.js';
 const NICHTSSAGEND = /^(index|dist|build|out|bundle|deploy|website|webseite|seite|download|archiv|neu|test|projekt)?$/i;
 const ALLGEMEIN = new Set('app web site website webseite seite page projekt project my mein meine mini the der die das neu neue new old alt test tests demo tmp temp index dist build kopie copy game spiel landing entwurf design html'.split(' '));
 
-/** Ordner, in dem schon verwandte Apps liegen. Gleiche Regel wie auf dem Server (library.relatedFolder), nur für die Anzeige. */
-export function vorschlag(slug) {
+/** Ordner nach den Sortierregeln, sonst der, in dem schon verwandte Apps liegen. Wie auf dem Server (library.placeNewApp), nur für die Anzeige. */
+export function vorschlag(slug, name = '') {
+  const r = passendeRegel(daten.sortRules.filter(x => !x.off || findeOrdner(x.folder)), [name, slug]); if (r) return { name: r.folder };
   const s = String(slug).split('-')[0]; if (s.length < 3 || ALLGEMEIN.has(s)) return null;
   const z = new Map(); for (const a of daten.apps) if (a.folderId && a.subdomain.split('-')[0] === s) z.set(a.folderId, (z.get(a.folderId) || 0) + 1);
   return findeOrdner([...z].sort((x, y) => y[1] - x[1])[0]?.[0]) || null;
@@ -69,7 +71,7 @@ export function zeigHochladen({ datei, app, ordner, quelle } = {}) {
         const h = $('#u-hin'), t = d?.dateien && [d.unter && `Nur der fertige Ordner „${d.unter}“ kommt mit.`, d.ausgelassen.length && `Nicht dabei: ${d.ausgelassen.join(', ')}.`].filter(Boolean).join(' '); h.hidden = !t || html; h.textContent = t || '';
       };
       const ordnerFeld = () => {
-        const x = $('#u-ord'); if (!x) return; const an = x.options.length ? x.value : vorabOrdner || '__auto', v = vorschlag(adr);
+        const x = $('#u-ord'); if (!x) return; const an = x.options.length ? x.value : vorabOrdner || '__auto', v = vorschlag(adr, name);
         x.innerHTML = ordnerWahl('', `<option value="__auto">Automatisch (${esc(v ? v.name : 'Startseite')})</option>${neuerOrdner ? `<option value="__eigen">${esc(neuerOrdner)}</option>` : ''}`);
         x.value = an; if (x.selectedIndex < 0) x.value = '__auto';
       };

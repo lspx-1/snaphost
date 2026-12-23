@@ -1,7 +1,7 @@
 // App-Symbole: symbol(app) zeichnet das Zeichen, huelle(app) dazu Schatten und Rundung.
 // Größe über die CSS-Variable --ic am Elternelement.
 import { GLYPHS } from './glyphs.js';
-import { esc, icon, kurz, zeit, jetzt, TAG, abgelaufen, lage } from './teile.js';
+import { esc, icon, kurz, zeit, jetzt, TAG, abgelaufen, lage, kaputt } from './teile.js';
 
 const PAL = [['#0f7b5c'], ['#e8481f'], ['#1f62e0'], ['#f5b91f', '#1d1600'], ['#c4245c'], ['#15264d'], ['#2a8f8a'], ['#1c2322']];
 const FARBE = /^#[0-9a-f]{6}$/i;
@@ -71,13 +71,14 @@ export function symbol(a) {
 export const huelle = (a, extra = '') => `<span class="huelle${abgelaufen(a) ? ' alt' : ''}">${symbol(a)}${extra}</span>`;
 
 export function marke(a) {
+  if (kaputt(a)) return `<span class="marke fehler">${icon('achtung')}</span>`;
   if (lage(a) === 'stopped') return `<span class="marke halt">${icon('halt')}</span>`;
   if (a.status === 'error') return `<span class="marke fehler">${icon('achtung')}</span>`;
   if (a.status === 'building') return `<span class="marke halt dreht">${icon('neu')}</span>`;
   const t = (zeit(a.expires_at) - jetzt()) / TAG;
   return a.expires_at && t > 0 && t < 4 && !abgelaufen(a) ? `<span class="marke">${t < 1 ? Math.max(1, Math.floor(t * 24)) + ' h' : Math.floor(t) + ' T'}</span>` : '';
 }
-export const zustandText = a => lage(a) === 'stopped' ? ', angehalten' : a.status === 'error' ? ', Fehler' : abgelaufen(a) ? ', abgelaufen' : '';
+export const zustandText = a => kaputt(a) ? (a.problem.kind === 'crashed' ? ', abgestürzt' : ', antwortet nicht') : lage(a) === 'stopped' ? ', angehalten' : a.status === 'error' ? ', Fehler' : abgelaufen(a) ? ', abgelaufen' : '';
 
 /** Symbol als Knopf: mit Name darunter (Startseite, Ordner) oder als kleines Symbol. */
 export const appKnopf = (a, name = true) => `<button type="button" class="${name ? 'app' : 'mini'}" data-app="${esc(a.id)}" aria-label="${esc(kurz(a) + zustandText(a))}"${name ? '' : ` data-tip="${esc(kurz(a))}"`}>${huelle(a, marke(a))}${name ? `<span class="n">${esc(kurz(a))}</span>` : ''}</button>`;

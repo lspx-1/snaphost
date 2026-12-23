@@ -1,5 +1,6 @@
 // Die Blätter Versionen, Logs und Daten im Projektfenster. Jedes bekommt (b, o) und liefert optional {ende, zeichne}.
 // Alles aus der App (Logs, Tabellen, Dateinamen) wird escaped oder als textContent gesetzt.
+import { sicherungenTeil } from './betrieb.js';
 import { q, qa, esc, zeichen, ruf, kurz, zeitpunkt, groesse, kopiere, melde, frage, mit, wahl } from './werkzeug.js';
 
 const leer = t => `<div class="leerblatt">${esc(t)}</div>`;
@@ -22,8 +23,9 @@ export function versionenBlatt(b, { hole, neu, tu }) {
   };
   const auf = async (v, k, zurueck) => mit(k, 'Wird gestartet', async () => {
     const alt = hole().version || 1;
-    try { await ruf(`/api/apps/${hole().id}/rollback`, 'POST', { version: v }); } finally { await neu(); if (b.isConnected) await lade(); }
-    melde(`Version ${v} ist online`, ...(zurueck ? [] : ['Rückgängig', () => auf(alt, null, true)]));
+    let r;
+    try { r = await ruf(`/api/apps/${hole().id}/rollback`, 'POST', { version: v }); } finally { await neu(); if (b.isConnected) await lade(); }
+    melde(`Version ${v} ist online${r.hint ? `. ${r.hint}` : ''}`, ...(zurueck ? [] : ['Rückgängig', () => auf(alt, null, true)]));
   });
   r.addEventListener('click', e => { const k = e.target.closest('[data-zurueck]'); if (k) auf(+k.dataset.zurueck, k); });
   lade();
@@ -70,19 +72,21 @@ const SEITE = 50;
 export function datenBlatt(b, { hole, neu }) {
   const a = hole();
   b.innerHTML = `<h3>Daten</h3><div class="rollt dat" tabindex="-1"><p class="hin">Wird geladen</p></div>`;
-  const r = q('.rollt', b); let s = null, datei = '', tabelle = '', ab = 0, lauf = 0;
+  const r = q('.rollt', b), sicher = sicherungenTeil({ hole, neu, lade: () => lade() }); let s = null, datei = '', tabelle = '', ab = 0, lauf = 0;
   const beispiel = `import Database from 'better-sqlite3';
 const db = new Database(process.env.DATABASE_PATH || './data/app.db');
+db.pragma('journal_mode = WAL'); // Schreiben geht auch während einer Sicherung
 db.exec('CREATE TABLE IF NOT EXISTS punkte (id INTEGER PRIMARY KEY, name TEXT, wert INT)');`;
   const hilfe = `<details class="mehr-i"><summary>So speichert eine App ihre Daten</summary><p class="hin">Alles in <code>/data</code> oder <code>./data</code> bleibt bei neuen Versionen und Neustarts erhalten. Der Pfad steht auch in <code>DATA_DIR</code>.</p><pre class="code" tabindex="0">${esc(beispiel)}</pre></details>`;
   const lade = async () => {
     try { s = (await ruf(`/api/apps/${a.id}/data`)).storage; } catch (e) { r.innerHTML = leer(e.message); return; }
-    if (!s.files.length) { r.innerHTML = (a.type === 'docker' ? leer('Diese App hat noch nichts gespeichert.') + hilfe : leer('Webseiten speichern keine Daten auf dem Server.')); return; }
+    if (!s.files.length) { r.innerHTML = (a.type === 'docker' ? leer('Diese App hat gerade nichts gespeichert.') + sicher.platz + hilfe : leer('Webseiten speichern keine Daten auf dem Server.')); sicher.zeig(b, false); return; }
     const t = s.sqlite?.tables || []; datei = s.sqlite?.file || '';
     if (!t.some(x => x.name === tabelle)) { tabelle = t[0]?.name || ''; ab = 0; }
     r.innerHTML = `<div class="da-k"><p><b>${groesse(s.totalSizeBytes)}</b> in ${s.fileCount} ${s.fileCount === 1 ? 'Datei' : 'Dateien'}</p><div><button class="kl" data-neu aria-label="Neu laden" data-tip="Neu laden">${zeichen('neu')}</button><a class="kn klein" href="/api/apps/${esc(a.id)}/data/download" download="${esc(a.subdomain)}-data.zip">${zeichen('laden')} Alles laden</a><button class="kn klein rot" data-leeren>Leeren</button></div></div>
       ${datei ? `<section><h4>Datenbank <small>${esc(datei)}</small></h4>${t.length ? `<div class="pillen" role="group" aria-label="Tabellen">${t.map(x => `<button data-t="${esc(x.name)}" aria-pressed="${x.name === tabelle}">${esc(x.name)} <small>${x.rowCount}</small></button>`).join('')}</div><div class="tab-r" tabindex="0" role="region" aria-label="Einträge"></div><div class="seiten"></div>` : '<p class="hin">Noch keine Tabellen.</p>'}</section>` : ''}
-      <section><h4>Dateien</h4>${s.files.map(f => `<div class="zeile"><div><strong>${esc(f.path)}</strong><small>${groesse(f.sizeBytes)}, geändert ${esc(zeitpunkt(f.mtime))}</small></div></div>`).join('')}</section>${hilfe}`;
+      <section><h4>Dateien</h4>${s.files.map(f => `<div class="zeile"><div><strong>${esc(f.path)}</strong><small>${groesse(f.sizeBytes)}, geändert ${esc(zeitpunkt(f.mtime))}</small></div></div>`).join('')}</section>${sicher.platz}${hilfe}`;
+    sicher.zeig(b, true);
     if (tabelle) seite();
   };
   const seite = async () => {
@@ -102,8 +106,16 @@ db.exec('CREATE TABLE IF NOT EXISTS punkte (id INTEGER PRIMARY KEY, name TEXT, w
     if (t) { tabelle = t.dataset.t; ab = 0; seite(); }
     if (w) { ab = Math.max(0, ab + w.dataset.s * SEITE); await seite(); const n = q(`[data-s="${w.dataset.s}"]:not(:disabled)`, b) || q('[data-s]:not(:disabled)', b); n?.focus({ preventScroll: true }); }
     if (e.target.closest('[data-neu]')) lade();
-    if (l && await frage({ titel: 'Alle Daten löschen?', text: `${kurz(a)} verliert alle gespeicherten Daten. Das lässt sich nicht rückgängig machen.`, knopf: 'Daten löschen', rot: true }))
-      mit(l, '', async () => { await ruf(`/api/apps/${a.id}/data`, 'DELETE'); melde('Daten gelöscht'); neu(); await lade(); });
+    if (l && await frage({ titel: 'Alle Daten löschen?', text: `${kurz(a)} fängt danach leer an. Der jetzige Stand bleibt als Sicherung und lässt sich zurückholen.`, knopf: 'Daten löschen', rot: true }))
+      mit(l, '', async () => {
+        const leere = ohne => ruf(`/api/apps/${a.id}/data${ohne ? '?without_backup=1' : ''}`, 'DELETE');
+        try { await leere(); } catch (e) {
+          if (e.status !== 409 || !await frage({ titel: 'Ohne Sicherung löschen?', text: `${e.message} Ohne Sicherung lässt sich das nicht rückgängig machen.`, knopf: 'Trotzdem löschen', rot: true })) throw e;
+          await leere(true);
+        }
+        melde('Daten gelöscht'); neu(); await lade();
+      });
+    sicher.klick(e);
   });
   lade();
 }

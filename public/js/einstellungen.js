@@ -1,11 +1,13 @@
-// Einstellungen: Aussehen, Konto, API-Schlüssel, KI einrichten (MCP), Anleitungen.
+// Einstellungen: Aussehen, Sortieren, Konto, API-Schlüssel, KI einrichten (MCP), Anleitungen.
 import { oeffne } from './ebenen.js';
 import { q, qa, esc, zeichen, ruf, insLicht, kopiere, melde, frage, mit, wahl, ruhig } from './werkzeug.js';
 import { schluesselBlatt, info } from './zugang.js';
 import { aussehen } from './aussehen.js';
+import { sortieren } from './sortieren.js';
+import { serverBlatt } from './betrieb.js';
 
-const TABS = [['aussehen', 'Aussehen', 'bild'], ['konto', 'Konto', 'schloss'], ['mcp', 'KI verbinden', 'ki'], ['schluessel', 'API-Schlüssel', 'schluessel'], ['anleitung', 'Anleitungen', 'buch']];
-const ALIAS = { hintergrund: 'aussehen', passwort: 'konto', api: 'schluessel', keys: 'schluessel', ki: 'mcp', cli: 'anleitung', rest: 'anleitung' };
+const TABS = [['aussehen', 'Aussehen', 'bild'], ['sortieren', 'Sortieren', 'ordner'], ['server', 'Server', 'kurve'], ['konto', 'Konto', 'schloss'], ['mcp', 'KI verbinden', 'ki'], ['schluessel', 'API-Schlüssel', 'schluessel'], ['anleitung', 'Anleitungen', 'buch']];
+const ALIAS = { hintergrund: 'aussehen', regeln: 'sortieren', passwort: 'konto', api: 'schluessel', keys: 'schluessel', ki: 'mcp', cli: 'anleitung', rest: 'anleitung' };
 
 // Bleibt über Tab-Wechsel erhalten, nur im Speicher: der frisch erzeugte Schlüssel ist nirgends sonst lesbar.
 const mcp = { client: 'claude', weg: 'local', os: /Windows/i.test(navigator.userAgent) ? 'win' : 'unix', token: null };
@@ -67,6 +69,8 @@ function abgemeldet() { try { sessionStorage.clear(); } catch { /* egal */ } loc
 
 const BLATT = {
   aussehen,
+  sortieren,
+  server: serverBlatt,
 
   konto(b) {
     b.innerHTML = `<h3>Passwort ändern</h3><form class="fo" novalidate>
@@ -75,8 +79,7 @@ const BLATT = {
       <div class="fg"><label for="k-neu">Neues Passwort</label><input class="feldein" type="password" id="k-neu" autocomplete="new-password" aria-describedby="k-h"><div class="pruef" id="k-h">Mindestens 8 Zeichen</div></div>
       <div class="fg"><label for="k-neu2">Neues Passwort wiederholen</label><input class="feldein" type="password" id="k-neu2" autocomplete="new-password"></div>
       <div class="pruef nein" role="alert" id="k-f" hidden></div>
-      <button class="kn fest">Passwort speichern</button><p class="hin">Alle anderen Geräte werden dabei abgemeldet. API-Schlüssel gelten weiter.</p></form>
-      <h3>Server</h3><dl class="p-dat es-dat" id="k-i"></dl>`;
+      <button class="kn fest">Passwort speichern</button><p class="hin">Alle anderen Geräte werden dabei abgemeldet. API-Schlüssel gelten weiter.</p></form>`;
     const f = q('form', b), fehler = (t, feld) => { const x = q('#k-f', b); x.hidden = !t; x.textContent = t || ''; if (feld) q(feld, b).focus(); };
     f.addEventListener('submit', e => {
       e.preventDefault(); fehler('');
@@ -89,23 +92,19 @@ const BLATT = {
         f.reset(); melde('Passwort geändert');
       });
     });
-    info().then(i => {
-      const l = q('#k-i', b); if (!l) return;
-      l.innerHTML = [['Adressen', '*.' + i.rootDomain], ['Server-Apps', i.dockerAvailable ? 'Bereit' : 'Docker fehlt'], ['Version', String(i.version || 'unbekannt').slice(0, 7)]].map(([x, y]) => `<div><dt>${x}</dt><dd>${esc(y)}</dd></div>`).join('');
-    }).catch(() => {});
   },
 
   schluessel(b) { schluesselBlatt(b); },
 
   mcp(b) {
-    b.innerHTML = `<h3>KI verbinden</h3><p class="hin oben0">Deine KI kann dann Projekte hochladen, sortieren, aufräumen und Logs lesen. Direkt aus dem Chat.</p>
+    b.innerHTML = `<h3>KI verbinden</h3><p class="hin oben0">Deine KI kann dann Projekte bauen, selbst ansehen und verbessern, die Startseite sortieren, aufräumen und nachsehen, ob alles läuft. Direkt aus dem Chat.</p>
       <div class="zwei"><div class="fg"><span class="lb">Programm</span>${wahl('m-client', [['claude', 'Claude Code'], ['json', 'Cursor, Claude Desktop']], mcp.client, 'Programm')}</div>
       <div class="fg"><span class="lb">Verbindung</span>${wahl('m-weg', [['local', 'Lokal'], ['remote', 'Über das Internet']], mcp.weg, 'Verbindung')}</div></div>
       <div class="fg" id="m-os"><span class="lb">Computer</span>${wahl('m-os', [['win', 'Windows'], ['unix', 'Mac, Linux']], mcp.os, 'Computer')}</div>
       <p class="hin" id="m-hin"></p>
       <ol class="schritte"><li><div class="s-k"><b>Schlüssel erzeugen</b><button class="kn klein" data-erzeug>${mcp.token ? 'Neuen erzeugen' : 'Schlüssel erzeugen'}</button></div><p class="hin" id="m-tok"></p></li>
       <li><div class="s-k"><b id="m-wo"></b><button class="kn klein fest" data-kopier>${zeichen('kopie')} Kopieren</button></div><pre class="code" tabindex="0" id="m-code"></pre><p class="hin" id="m-extra"></p></li>
-      <li><div class="s-k"><b>Ausprobieren</b></div><p class="hin" id="m-pr"></p><ul class="bsp"><li>„Sortier meine Projekte bitte in Ordner.“</li><li>„Was kann weg? Lösch das unnötige Zeug.“</li><li>„Lade diesen Ordner als mein-spiel hoch, dauerhaft.“</li><li>„Warum lädt mein-spiel nicht? Schau in die Logs.“</li><li>„Mach das letzte Update von mein-spiel rückgängig.“</li></ul></li></ol>`;
+      <li><div class="s-k"><b>Ausprobieren</b></div><p class="hin" id="m-pr"></p><ul class="bsp"><li>„Sortier meine Projekte bitte in Ordner.“</li><li>„Was kann weg? Lösch das unnötige Zeug.“</li><li>„Lade diesen Ordner als mein-spiel hoch und sieh es dir an.“</li><li>„Jam-Spiele ab jetzt immer in den Ordner Spiele.“</li><li>„Läuft alles? Warum lädt mein-spiel nicht?“</li><li>„Mach das letzte Update von mein-spiel rückgängig.“</li></ul></li></ol>`;
     let repo = 'lspx-1/snaphost';
     const mal = () => {
       const c = mcp.client === 'claude', lokal = mcp.weg === 'local';

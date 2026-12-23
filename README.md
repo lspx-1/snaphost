@@ -7,10 +7,11 @@
 * ⏱️ **Ablaufdatum (TTL):** Automatische Bereinigung nach 1h, 24h, 7d oder dauerhafte Links.
 * ✏️ **Smarte Subdomains:** Automatisch aus Dateiname abgeleitet (z. B. `mein-spiel.zip` -> `mein-spiel`), Zufalls-Slugs oder eigene Wunsch-Namen.
 * 🤖 **KI-Schnittstelle:** Mit nur einem cURL-Befehl lädt jede KI (Claude, Cursor, Antigravity, ChatGPT) fertige Projekte direkt hoch.
-* 🧩 **MCP-Server:** Claude Code, Cursor & Co. bekommen direkte Tools (`deploy`, `get_logs`, `rollback_app` …) – lokal per `npx github:lspx-1/snaphost mcp` oder remote über `/mcp`. Einrichtung per Klick im Dashboard (**MCP-Server**) oder in [DEPLOY-CLI.md](./DEPLOY-CLI.md#-7-mcp-server-claude-code-cursor-claude-desktop--co).
+* 🧩 **MCP-Server:** Claude Code, Cursor & Co. bekommen direkte Tools: Projekte bauen, einzelne Dateien ändern, das Ergebnis selbst ansehen (Bild, Fehler, Handy), an einer Testkopie ausprobieren und zurückrollen – lokal per `npx github:lspx-1/snaphost mcp` oder remote über `/mcp`. Einrichtung per Klick im Dashboard (**MCP-Server**) oder in [DEPLOY-CLI.md](./DEPLOY-CLI.md#-7-mcp-server-claude-code-cursor-claude-desktop--co).
 * 🎛️ **Launcher:** Startbildschirm mit Ordnern, Dock, Vorschaubildern, Suche, Drag & Drop Upload, Live-Logs und API-Keys. Neue Apps finden ihren Ordner selbst.
 * 🌌 **Hintergründe:** OLED-Motive mit echtem Schwarz, Schnee oder eigene Bilder, getrennt für Hell und Dunkel und auf allen Geräten gleich.
-* 🧹 **Aufräumen per KI:** „Sortier das mal, lösch das unnötige Zeug“ genügt. Der Agent sortiert in einem Schritt (mit Rückgängig), nennt überflüssige Apps und legt sie nach deinem Ja in den Papierkorb.
+* 🧹 **Aufräumen per KI:** „Sortier das mal, lösch das unnötige Zeug“ genügt. Der Agent sortiert in einem Schritt (mit Rückgängig), nennt überflüssige Apps und legt sie nach deinem Ja in den Papierkorb. Eigene Regeln („Jam-Spiele immer nach Spiele“) gelten auch für neue Projekte.
+* 📈 **Betrieb:** Aufrufe je Tag, Hinweis bei abgestürzten Apps, Überblick über den Server und Sicherungen der gespeicherten Daten vor jedem Update.
 * 🗑️ **Papierkorb:** Gelöschte Apps lassen sich 14 Tage lang samt Dateien und Daten zurückholen (`TRASH_DAYS`).
 
 > 📖 **Architektur & Entwickler-Handbuch:** Siehe [ARCHITECTURE.md](./ARCHITECTURE.md) für den vollständigen Systemaufbau, Designentscheidungen und Verbesserungsideen.  

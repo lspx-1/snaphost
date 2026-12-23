@@ -44,6 +44,7 @@ function mehrMenue(k) {
     { text: 'Apps auswählen', zeichen: 'wahl', tu: () => starteAuswahl() },
     { text: 'Papierkorb' + (daten.trashCount ? ` (${daten.trashCount})` : ''), zeichen: 'eimer', tu: () => mit('papierkorb', m => m.zeigPapierkorb()) },
     daten.canUndo && { text: 'Letzte Sortierung zurücknehmen', zeichen: 'undo', tu: letzteZurueck },
+    { text: 'Nach Regeln sortieren', zeichen: 'ordner', tu: () => zeigEinstellungen('sortieren') },
     null,
     { text: 'Mit KI verbinden', zeichen: 'ki', tu: () => zeigEinstellungen('mcp') },
     { text: 'Einstellungen', zeichen: 'regler', tu: () => zeigEinstellungen() },
@@ -67,7 +68,7 @@ document.addEventListener('click', e => {
   const b = n('[data-behalten]'); if (b) { const x = app(b.dataset.behalten); return x && behalte(x); }
   if (a) { const x = app(a.dataset.app); return x && zeigProjekt(x, a.classList.contains('bildknopf') ? () => $('[data-fenster]') : a.classList.contains('app-z') ? () => $('.huelle', a) : undefined); }
   const o = n('[data-auf]'); if (o) return zeigOrdner(o.dataset.auf);
-  if (n('[data-zu]') || t.classList.contains('schleier')) return schliesse();
+  if (n('[data-zu]:not(#meldung)') || t.classList.contains('schleier')) return schliesse();
   if (n('#hoch,[data-hochladen]')) return zeigHochladen({});
   if (n('#suchfeld')) return zeigSuche();
   if (n('#thema')) return wechsle();

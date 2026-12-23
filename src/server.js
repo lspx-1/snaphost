@@ -16,10 +16,17 @@ import { authRouter } from './routes/auth.js';
 import { apiRouter } from './routes/api.js';
 import previewsRouter from './routes/previews.js';
 import wallpapersRouter from './routes/wallpapers.js';
+import bauenRouter from './routes/bauen.js';
+import sehenRouter from './routes/sehen.js';
+import startRouter from './routes/start.js';
+import betriebRouter from './routes/betrieb.js';
 import { previews } from './services/previews.js';
+import { besuche } from './services/besuche.js';
+import { gesundheit } from './services/gesundheit.js';
+import { raeumeAuf, starteWieder } from './services/datentausch.js';
 import { requireAuth } from './middleware/auth.js';
 import { createHttpHandler } from './mcp.js';
-import { escapeHtml } from './utils/html.js';
+import { sendeFehler } from './utils/fehlerseite.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,28 +97,36 @@ app.use(async (req, res, next) => {
     const appRecord = appDb.getAppBySubdomain(subdomain);
 
     if (!appRecord) {
-      return res.status(404).send(renderNotFoundPage(subdomain, 'App wurde nicht gefunden oder existiert nicht.'));
+      return sendeFehler(req, res, 'weg', subdomain);
     }
 
     if (appRecord.status === 'expired') {
-      return res.status(410).send(renderNotFoundPage(subdomain, 'Diese temporäre Vorschau ist abgelaufen.'));
+      return sendeFehler(req, res, 'abgelaufen', subdomain);
     }
 
     if (appRecord.status === 'stopped') {
-      return res.status(503).send(renderNotFoundPage(subdomain, 'Diese Anwendung ist derzeit offline / angehalten.'));
+      return sendeFehler(req, res, 'aus', subdomain);
+    }
+
+    // While an update is built, the old container may still answer. Then the proxy decides.
+    if (appRecord.status === 'building' && !appRecord.container_id) {
+      return sendeFehler(req, res, 'bau', subdomain);
     }
 
     if (appRecord.status === 'error') {
-      return res.status(500).send(renderNotFoundPage(subdomain, `App konnte nicht gestartet werden (Build-Fehler). ${appRecord.status_message ? '<br><small>' + escapeHtml(appRecord.status_message) + '</small>' : ''}`));
+      return sendeFehler(req, res, 'kaputt', subdomain); // the reason is only shown in SnapHost
     }
 
     // Password Protection / Basic Auth
     if (!internal && !hasValidAppPassword(req, appRecord)) {
       res.setHeader('WWW-Authenticate', 'Basic realm="Geschützte Seite", charset="UTF-8"');
-      return res.status(401).send('Passwort erforderlich');
+      return sendeFehler(req, res, 'passwort', subdomain);
     }
 
-    if (!internal) appDb.touchApp(appRecord.id);
+    if (!internal) {
+      appDb.touchApp(appRecord.id);
+      besuche.zaehle(req, res, appRecord.id);
+    }
 
     if (appRecord.type === 'static') {
       return staticService.serve(req, res, appRecord);
@@ -135,6 +150,7 @@ app.use((req, res, next) => {
 // Serve Admin UI static files. Browsers keep them but ask every time (304 via ETag), Cloudflare never stores them.
 app.use(express.static(publicDir, {
   setHeaders: (res, filePath) => {
+    if (/\.woff2$/.test(filePath)) res.setHeader('Access-Control-Allow-Origin', '*'); // error pages on app addresses use the same font
     if (/\.(html|js|css)$/.test(filePath)) res.setHeader('Cache-Control', 'private, no-cache');
     // Backgrounds carry a version in their address and never change under it
     else if (/\.(avif|webp)$/.test(filePath) && res.req.query.v) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -152,6 +168,10 @@ app.use('/api/system', systemRouter);
 app.use('/auth', authRouter);
 app.use('/api', previewsRouter);
 app.use('/api', wallpapersRouter);
+app.use('/api', bauenRouter);
+app.use('/api', sehenRouter);
+app.use('/api', startRouter);
+app.use('/api', betriebRouter);
 app.use('/api', apiRouter);
 
 // MCP-Endpunkt (Model Context Protocol) für KI-Clients: Tools rufen die REST-API per Loopback auf
@@ -279,73 +299,11 @@ server.on('upgrade', (req, socket, head) => {
   }
 });
 
-// Friendly 404 / Expired HTML template
-function renderNotFoundPage(rawSubdomain, message) {
-  const subdomain = escapeHtml(rawSubdomain);
-  return `<!DOCTYPE html>
-<html lang="de">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SnapHost - ${subdomain}</title>
-  <style>
-    body {
-      margin: 0;
-      background: radial-gradient(circle at top, #1e293b, #0f172a);
-      color: #f8fafc;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      height: 100vh;
-      text-align: center;
-    }
-    .card {
-      background: rgba(30, 41, 59, 0.7);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      padding: 2.5rem;
-      border-radius: 1.5rem;
-      max-width: 480px;
-      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
-    }
-    .icon { font-size: 3.5rem; margin-bottom: 1rem; }
-    h1 { margin: 0 0 0.5rem; font-size: 1.6rem; font-weight: 700; }
-    .badge {
-      display: inline-block;
-      padding: 0.25rem 0.75rem;
-      border-radius: 9999px;
-      background: #334155;
-      font-size: 0.85rem;
-      color: #38bdf8;
-      margin-bottom: 1rem;
-      font-family: monospace;
-    }
-    p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0.5rem 0 1.5rem; }
-    a {
-      color: #38bdf8;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 0.9rem;
-    }
-    a:hover { text-decoration: underline; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="icon">🚀</div>
-    <div class="badge">${subdomain}</div>
-    <h1>App nicht erreichbar</h1>
-    <p>${message}</p>
-    <a href="/">Zum SnapHost Dashboard &rarr;</a>
-  </div>
-</body>
-</html>`;
-}
-
 // -------------------------------------------------------------
 // Start Server & Background Services
 // -------------------------------------------------------------
+raeumeAuf(); // data folders that were being swapped when SnapHost stopped
+
 server.listen(config.port, config.host, () => {
   console.log(`
 ┌─────────────────────────────────────────────────────────────┐
@@ -366,6 +324,9 @@ server.listen(config.port, config.host, () => {
   // Start TTL janitor and screenshots
   janitor.start();
   previews.start();
+  besuche.start();
+  gesundheit.start();
+  starteWieder().catch((err) => console.error('[Sicherung]', err.message));
 });
 
 // Graceful shutdown
@@ -376,6 +337,9 @@ process.on('SIGINT', () => {
     process.exit(0);
   });
 });
+
+// systemctl stop/restart: end through process.exit, so that the last visits are saved
+process.on('SIGTERM', () => process.exit(0));
 
 export { app, server };
 export default app;
