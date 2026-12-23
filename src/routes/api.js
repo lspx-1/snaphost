@@ -1,13 +1,22 @@
+import crypto from 'crypto';
 import express from 'express';
 import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
-import { appDb } from '../db.js';
+import { appDb, tx } from '../db.js';
 import { deployerService } from '../services/deployer.js';
 import { dockerService } from '../services/docker.js';
+import { library, iconNames } from '../services/library.js';
+import { trash } from '../services/trash.js';
+import { wallpapers } from '../services/wallpapers.js';
+import { findCleanupCandidates } from '../services/cleanup.js';
+import { hasContent, sizes } from '../services/storage.js';
+import { liveStatuses, presentApp, presentTrashed, PASSWORD_MASK } from '../services/view.js';
+import { HttpError } from '../utils/errors.js';
 import { requireAuth } from '../middleware/auth.js';
 import { sanitizeSubdomain } from '../utils/slug.js';
+import { withAppLock } from '../utils/lock.js';
 import { getVersion } from '../services/updater.js';
 import AdmZip from 'adm-zip';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,13 +33,19 @@ const upload = multer({
   limits: { fileSize: config.maxUploadSizeBytes }
 });
 
-// Helper: Format App URL
-function formatAppUrl(subdomain) {
-  if (config.rootDomain === 'localhost') {
-    return `http://${subdomain}.localhost:${config.port}`;
+// API keys belong to agents and scripts: they never get a password in clear text
+const viewOptions = (req) => ({ folderNames: library.folderNames(), forApiKey: req.authType === 'api_key' });
+
+/** Route that answers errors as JSON: HttpError with its own status, everything else as 500. */
+const route = (fn) => async (req, res) => {
+  try {
+    await fn(req, res);
+  } catch (err) {
+    if (res.headersSent) return res.end();
+    if (!(err instanceof HttpError)) console.error(`[API] ${req.method} ${req.originalUrl}:`, err);
+    res.status(err.status || 500).json({ ok: false, success: false, error: err.message });
   }
-  return `https://${subdomain}.${config.rootDomain}`;
-}
+};
 
 // -------------------------------------------------------------
 // 1. Deploy App (ZIP file upload)
@@ -59,17 +74,18 @@ apiRouter.post('/deploy', requireAuth, upload.single('file'), async (req, res) =
       customSubdomain: req.body.slug || req.body.name || req.body.subdomain,
       ttl: req.body.ttl,
       requestedType: req.body.type,
-      title: req.body.title || req.body.name || originalFilename,
+      title: library.cleanTitle(req.body.title || req.body.name || ''),
       internalPort: req.body.port ? parseInt(req.body.port, 10) : undefined,
       password: req.body.password,
-      spa: req.body.spa
+      spa: req.body.spa,
+      folder: req.body.folder
     });
 
     const appOrSite = result.app || result;
     res.status(201).json({
       ok: true,
       success: true,
-      message: 'Deployment erfolgreich erstellt!',
+      message: result.action === 'updated' ? `App '${result.subdomain}' aktualisiert (Version ${result.version}).` : 'Deployment erfolgreich erstellt!',
       ...result,
       site: appOrSite,
       app: appOrSite
@@ -92,130 +108,130 @@ apiRouter.post('/deploy', requireAuth, upload.single('file'), async (req, res) =
 // -------------------------------------------------------------
 // 2. List Apps / Sites
 // -------------------------------------------------------------
-apiRouter.get(['/apps', '/sites'], requireAuth, async (req, res) => {
-  try {
-    const apps = appDb.listApps();
-    const formatted = await Promise.all(apps.map(async (app) => {
-      let liveStatus = app.status;
-      if (app.type === 'docker' && app.container_id && app.status === 'running') {
-        liveStatus = await dockerService.getStatus(app.container_id);
-      }
-      return {
-        ...app,
-        url: formatAppUrl(app.subdomain),
-        liveStatus,
-        meta: JSON.parse(app.meta || '{}')
-      };
-    }));
+apiRouter.get(['/apps', '/sites'], requireAuth, route(async (req, res) => {
+  const statusOf = await liveStatuses();
+  const options = viewOptions(req);
+  const apps = appDb.listApps().map((app) => presentApp(app, { ...options, liveStatus: statusOf(app) }));
+  res.json({ ok: true, success: true, apps, sites: apps });
+}));
 
-    res.json({ ok: true, success: true, apps: formatted, sites: formatted });
-  } catch (err) {
-    res.status(500).json({ ok: false, success: false, error: err.message });
-  }
-});
+// -------------------------------------------------------------
+// 2b. Everything the start page needs, in one answer
+// -------------------------------------------------------------
+apiRouter.get('/home', requireAuth, route(async (req, res) => {
+  const statusOf = await liveStatuses();
+  const options = viewOptions(req);
+  const body = {
+    ok: true,
+    apps: appDb.listApps()
+      .sort((a, b) => a.position - b.position || (a.created_at < b.created_at ? 1 : -1))
+      .map((app) => presentApp(app, { ...options, liveStatus: statusOf(app) })),
+    folders: library.listFolders(),
+    trashCount: appDb.countTrash(),
+    canUndo: library.canUndo(),
+    wallpaper: wallpapers.current(),
+    info: buildInfo()
+  };
+  // The time is not part of the ETag, otherwise no answer would ever be "unchanged"
+  const etag = `"${crypto.createHash('sha1').update(JSON.stringify(body)).digest('base64url')}"`;
+  res.set('ETag', etag);
+  res.set('Cache-Control', 'private, no-cache');
+  // Compared here because fetch() adds "Cache-Control: no-cache", which makes Express ignore the tag.
+  // Cloudflare turns the tag into a weak one (W/).
+  if ((req.headers['if-none-match'] || '').split(',').some((t) => t.trim().replace(/^W\//, '') === etag)) return res.status(304).end();
+  res.json({ ...body, now: new Date().toISOString() });
+}));
 
 // -------------------------------------------------------------
 // 3. Get Single App / Site (by ID or Subdomain)
 // -------------------------------------------------------------
-apiRouter.get(['/apps/:identifier', '/sites/:identifier'], requireAuth, async (req, res) => {
+apiRouter.get(['/apps/:identifier', '/sites/:identifier'], requireAuth, route(async (req, res) => {
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
-  if (!app) {
-    return res.status(404).json({ ok: false, success: false, error: 'App/Site nicht gefunden' });
-  }
+  if (!app) throw new HttpError(404, 'App/Site nicht gefunden');
 
   let liveStatus = app.status;
   if (app.type === 'docker' && app.container_id) {
     liveStatus = await dockerService.getStatus(app.container_id);
   }
-
-  const appObj = {
-    ...app,
-    url: formatAppUrl(app.subdomain),
-    liveStatus,
-    meta: JSON.parse(app.meta || '{}')
-  };
-
-  res.json({
-    ok: true,
-    success: true,
-    app: appObj,
-    site: appObj
-  });
-});
+  const appObj = presentApp(app, { ...viewOptions(req), liveStatus });
+  res.json({ ok: true, success: true, app: appObj, site: appObj });
+}));
 
 // -------------------------------------------------------------
 // 4. Update App / Site Settings (Subdomain rename, TTL, title, password, etc.)
 // -------------------------------------------------------------
-apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, (req, res) => {
+apiRouter.patch(['/apps/:identifier', '/sites/:identifier'], requireAuth, route(async (req, res) => {
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
-  if (!app) {
-    return res.status(404).json({ ok: false, success: false, error: 'App/Site nicht gefunden' });
+  if (!app) throw new HttpError(404, 'App/Site nicht gefunden');
+
+  const body = req.body || {};
+  for (const key of ['ttl', 'title', 'name', 'password', 'start', 'build']) {
+    if (body[key] !== undefined && body[key] !== null && !['string', 'number'].includes(typeof body[key])) {
+      throw new HttpError(400, `"${key}" muss Text sein.`);
+    }
   }
+  if (body.env !== undefined && body.env !== null && typeof body.env !== 'object') throw new HttpError(400, '"env" muss ein Objekt sein.');
 
   const updates = {};
-  const requestedSlug = req.body.slug || req.body.subdomain;
+  const requestedSlug = body.slug || body.subdomain;
 
   // Rename Subdomain / Slug
   if (requestedSlug && requestedSlug !== app.subdomain) {
     const sanitized = sanitizeSubdomain(requestedSlug);
     if (!sanitized) {
-      return res.status(400).json({
-        ok: false,
-        success: false,
-        error: 'Ungültiger Subdomain-Name. Min. 3 Kleinbuchstaben/Zahlen/Bindestriche.'
-      });
+      throw new HttpError(400, 'Ungültiger Subdomain-Name. Min. 3 Kleinbuchstaben/Zahlen/Bindestriche.');
     }
     const existing = appDb.getAppBySubdomain(sanitized);
     if (existing && existing.id !== app.id) {
-      return res.status(400).json({
-        ok: false,
-        success: false,
-        error: `Subdomain '${sanitized}' ist bereits durch eine andere App belegt.`
-      });
+      throw new HttpError(400, `Subdomain '${sanitized}' ist bereits durch eine andere App belegt.`);
     }
     updates.subdomain = sanitized;
   }
 
   // Change TTL / Expiration
-  if (req.body.ttl !== undefined) {
-    updates.ttl = req.body.ttl;
-    updates.expires_at = deployerService.calculateExpiresAt(req.body.ttl);
+  let comesBack = false;
+  if (body.ttl !== undefined) {
+    updates.ttl = String(body.ttl || 'permanent');
+    updates.expires_at = deployerService.calculateExpiresAt(updates.ttl);
+    if (app.status === 'expired') {
+      if (!hasContent(app.id)) throw new HttpError(409, 'Die Dateien dieser abgelaufenen App sind schon gelöscht. Lade sie neu hoch.');
+      comesBack = true;
+    }
   }
 
-  if (req.body.title !== undefined || req.body.name !== undefined) {
-    updates.title = req.body.title || req.body.name;
+  if (body.password !== undefined && !(req.authType === 'api_key' && body.password === PASSWORD_MASK)) {
+    updates.password = body.password === '' || body.password === null ? null : String(body.password);
   }
 
-  if (req.body.password !== undefined) {
-    updates.password = req.body.password === '' ? null : req.body.password;
+  if (body.spa !== undefined) updates.spa = body.spa === true || body.spa === 'true' || body.spa === 1;
+
+  if (body.port !== undefined && body.port !== '') {
+    updates.container_port = parseInt(body.port, 10); // counts from the next build on
+    if (!(updates.container_port > 0 && updates.container_port < 65536)) throw new HttpError(400, 'Der Port ist ungültig.');
   }
 
-  if (req.body.spa !== undefined) {
-    updates.spa = req.body.spa === true || req.body.spa === 'true' || req.body.spa === 1;
-  }
+  if (body.start !== undefined) updates.start_cmd = body.start;
+  if (body.build !== undefined) updates.build_cmd = body.build;
+  if (body.env !== undefined) updates.env_vars = body.env;
 
-  if (req.body.port !== undefined && req.body.port !== '') {
-    updates.internal_port = parseInt(req.body.port, 10);
-  }
+  // Name, folder, place, dock and icon belong to the library: same rules and same undo as sorting
+  const move = {};
+  if (body.title !== undefined || body.name !== undefined) move.title = String(body.title ?? body.name ?? '');
+  for (const key of ['folder', 'position', 'dock', 'icon']) if (body[key] !== undefined) move[key] = body[key];
+  if (body.folderId !== undefined && move.folder === undefined) move.folder = body.folderId;
 
-  if (req.body.start !== undefined) updates.start_cmd = req.body.start;
-  if (req.body.build !== undefined) updates.build_cmd = req.body.build;
-  if (req.body.env !== undefined) updates.env_vars = req.body.env;
-
-  const updated = appDb.updateApp(app.id, updates);
-  const updatedObj = {
-    ...updated,
-    url: formatAppUrl(updated.subdomain)
-  };
-
-  res.json({
-    ok: true,
-    success: true,
-    message: 'App/Site erfolgreich aktualisiert',
-    app: updatedObj,
-    site: updatedObj
+  const undoId = tx(() => {
+    const moved = Object.keys(move).length
+      ? library.organize({ moves: [{ app: app.id, ...move }], reason: `${app.subdomain} geändert` })
+      : null;
+    appDb.updateApp(app.id, updates);
+    return moved?.undoId || null;
   });
-});
+  if (comesBack) await withAppLock(app.id, () => deployerService.bringOnline(app.id));
+
+  const updated = presentApp(appDb.getAppById(app.id), viewOptions(req));
+  res.json({ ok: true, success: true, message: 'App/Site erfolgreich aktualisiert', app: updated, site: updated, undoId });
+}));
 
 // -------------------------------------------------------------
 // 4b. Get App / Site Deployments History
@@ -251,7 +267,7 @@ apiRouter.post(['/apps/:identifier/deploy', '/sites/:identifier/deploy'], requir
       rawHtml,
       ttl: req.body.ttl,
       requestedType: req.body.type,
-      title: req.body.title || req.body.name,
+      title: library.cleanTitle(req.body.title || req.body.name || ''),
       internalPort: req.body.port ? parseInt(req.body.port, 10) : undefined,
       password: req.body.password,
       spa: req.body.spa
@@ -283,7 +299,7 @@ apiRouter.post(['/apps/:identifier/rebuild', '/sites/:identifier/rebuild'], requ
     const result = await deployerService.rebuild(req.params.identifier);
     res.json({ ok: true, success: true, ...result });
   } catch (err) {
-    res.status(400).json({ ok: false, success: false, error: err.message });
+    res.status(err.status || 400).json({ ok: false, success: false, error: err.message });
   }
 });
 
@@ -292,7 +308,7 @@ apiRouter.post(['/apps/:identifier/rebuild', '/sites/:identifier/rebuild'], requ
 // -------------------------------------------------------------
 apiRouter.post(['/apps/:identifier/rollback', '/sites/:identifier/rollback'], requireAuth, async (req, res) => {
   try {
-    const targetVersion = req.body.version ? parseInt(req.body.version, 10) : null;
+    const targetVersion = req.body?.version ? parseInt(req.body.version, 10) : null;
     const result = await deployerService.rollback(req.params.identifier, targetVersion);
     res.json({ ok: true, success: true, ...result });
   } catch (err) {
@@ -303,50 +319,29 @@ apiRouter.post(['/apps/:identifier/rollback', '/sites/:identifier/rollback'], re
 // -------------------------------------------------------------
 // 8. Restart / Start (Docker apps & Static apps)
 // -------------------------------------------------------------
-apiRouter.post(['/apps/:identifier/restart', '/sites/:identifier/restart'], requireAuth, async (req, res) => {
+apiRouter.post(['/apps/:identifier/restart', '/sites/:identifier/restart'], requireAuth, route(async (req, res) => {
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
-  if (!app) return res.status(404).json({ ok: false, success: false, error: 'App nicht gefunden' });
-
-  if (app.type === 'static') {
-    appDb.updateApp(app.id, { status: 'running' });
-    return res.json({ ok: true, success: true, message: 'Statische Seite wieder online gestellt.' });
-  }
-
-  try {
-    if (app.container_id) {
-      await dockerService.restart(app.container_id);
-    } else {
-      await deployerService.rebuild(app.id);
-    }
-    appDb.updateApp(app.id, { status: 'running', status_message: null });
-    res.json({ ok: true, success: true, message: 'Container erfolgreich neu gestartet' });
-  } catch (err) {
-    res.status(500).json({ ok: false, success: false, error: err.message });
-  }
-});
+  if (!app) throw new HttpError(404, 'App nicht gefunden');
+  await deployerService.restart(app.id);
+  res.json({ ok: true, success: true, message: app.type === 'static' ? 'Statische Seite wieder online gestellt.' : 'Container erfolgreich neu gestartet' });
+}));
 
 // -------------------------------------------------------------
 // 9. Stop / Offline Nehmen
 // -------------------------------------------------------------
-apiRouter.post(['/apps/:identifier/stop', '/sites/:identifier/stop'], requireAuth, async (req, res) => {
+apiRouter.post(['/apps/:identifier/stop', '/sites/:identifier/stop'], requireAuth, route(async (req, res) => {
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
-  if (!app) return res.status(404).json({ ok: false, success: false, error: 'App nicht gefunden' });
+  if (!app) throw new HttpError(404, 'App nicht gefunden');
+  if (app.status === 'expired') throw new HttpError(409, 'Die App ist abgelaufen und schon offline.');
 
-  if (app.type === 'static') {
+  await withAppLock(app.id, async () => {
+    const current = appDb.getAppById(app.id);
+    if (!current || current.deleted_at) throw new HttpError(404, 'App nicht gefunden');
+    if (current.type === 'docker' && current.container_id) await dockerService.stop(current.container_id);
     appDb.updateApp(app.id, { status: 'stopped' });
-    return res.json({ ok: true, success: true, message: 'Statische Seite offline genommen.' });
-  }
-
-  try {
-    if (app.container_id) {
-      await dockerService.stop(app.container_id);
-    }
-    appDb.updateApp(app.id, { status: 'stopped' });
-    res.json({ ok: true, success: true, message: 'Container erfolgreich angehalten (offline)' });
-  } catch (err) {
-    res.status(500).json({ ok: false, success: false, error: err.message });
-  }
-});
+  });
+  res.json({ ok: true, success: true, message: app.type === 'static' ? 'Statische Seite offline genommen.' : 'Container erfolgreich angehalten (offline)' });
+}));
 
 // -------------------------------------------------------------
 // 10. Get Logs (Build Logs + Container stdout/stderr)
@@ -368,7 +363,7 @@ apiRouter.get(['/apps/:identifier/logs', '/sites/:identifier/logs'], requireAuth
   }
 
   if (app.type === 'docker' && app.container_id) {
-    const cLogs = await dockerService.getLogs(app.container_id, req.query.tail || 200);
+    const cLogs = await dockerService.getLogs(app.container_id, Math.min(Math.max(parseInt(req.query.tail, 10) || 200, 1), 5000));
     combined += '=== CONTAINER RUNTIME LOGS ===\n' + cLogs;
   } else if (!combined) {
     combined = 'Statische Seite aktiv. Keine Fehlermeldungen oder Server-Logs vorhanden.';
@@ -536,7 +531,8 @@ apiRouter.get(['/apps/:identifier/data/table', '/sites/:identifier/data/table'],
   }
 
   const reqFile = (req.query.file || 'app.db').toString().trim();
-  const safeFileName = path.basename(reqFile);
+  // Only files that scanDataDir lists, also in subfolders: "../" never matches
+  const safeFileName = scanDataDir(dataDir).files.find((f) => f.path === reqFile)?.path || path.basename(reqFile);
   const dbPath = path.join(dataDir, safeFileName);
 
   if (!fs.existsSync(dbPath)) {
@@ -617,43 +613,134 @@ apiRouter.delete(['/apps/:identifier/data', '/sites/:identifier/data'], requireA
   if (!app) return res.status(404).json({ ok: false, success: false, error: 'App nicht gefunden' });
 
   const dataDir = path.join(config.appsDir, app.id, 'data');
-  if (fs.existsSync(dataDir)) {
-    fs.rmSync(dataDir, { recursive: true, force: true });
+  try {
+    await withAppLock(app.id, async () => {
+      const current = appDb.getAppById(app.id);
+      if (!current || current.deleted_at) throw new HttpError(404, 'App nicht gefunden');
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.mkdirSync(dataDir, { recursive: true });
+      // If container running, restart it to re-initialize fresh schemas
+      if (current.type === 'docker' && current.container_id && current.status === 'running') await deployerService._startContainer(current).catch(() => {});
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ ok: false, success: false, error: err.message });
   }
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  // If container running, restart it to re-initialize fresh schemas
-  if (app.type === 'docker' && app.container_id && app.status === 'running') {
-    try {
-      await dockerService.restart(app.container_id);
-    } catch (_) {}
-  }
+  sizes.refresh(app.id);
 
   res.json({ ok: true, success: true, message: `Persistenter Speicher für '${app.subdomain}' wurde erfolgreich zurückgesetzt.` });
 });
 
 // -------------------------------------------------------------
-// 11. Delete App / Site
+// 11. Delete App / Site: into the trash, or for good with ?permanent=1
 // -------------------------------------------------------------
-apiRouter.delete(['/apps/:identifier', '/sites/:identifier'], requireAuth, async (req, res) => {
-  const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
-  if (!app) return res.status(404).json({ ok: false, success: false, error: 'App nicht gefunden' });
-
-  // Stop container
-  if (app.type === 'docker' && app.container_id) {
-    await dockerService.stopAndRemove(app.container_id);
+apiRouter.delete(['/apps/:identifier', '/sites/:identifier'], requireAuth, route(async (req, res) => {
+  const { identifier } = req.params;
+  const permanent = ['1', 'true'].includes(String(req.query.permanent ?? ''));
+  const live = appDb.getAppByIdOrSubdomain(identifier);
+  const trashed = permanent ? appDb.findInTrash(identifier) : null;
+  if (live && trashed) {
+    throw new HttpError(409, `„${live.subdomain}“ gibt es zweimal: online (${live.id}) und im Papierkorb (${trashed.id}). Nimm die App-ID.`);
   }
+  const app = live || (trashed && trash.findExact(identifier));
+  if (!app) throw new HttpError(404, 'App nicht gefunden');
 
-  // Delete files
-  const appDir = path.join(config.appsDir, app.id);
-  if (fs.existsSync(appDir)) {
-    fs.rmSync(appDir, { recursive: true, force: true });
+  const name = app.original_subdomain || app.subdomain;
+  if (permanent) {
+    await trash.destroy(app);
+    return res.json({ ok: true, success: true, permanent: true, message: `App '${name}' endgültig gelöscht.` });
   }
+  trash.put([app.id]);
+  res.json({ ok: true, success: true, permanent: false, id: app.id, message: `App '${name}' liegt im Papierkorb und wird nach ${config.trashDays} Tagen endgültig gelöscht.` });
+}));
 
-  // Remove DB record
-  appDb.deleteApp(app.id);
+// -------------------------------------------------------------
+// 12. Trash
+// -------------------------------------------------------------
+apiRouter.get('/trash', requireAuth, route(async (req, res) => {
+  const options = viewOptions(req);
+  res.json({ ok: true, trashDays: config.trashDays, apps: trash.list().map((app) => presentTrashed(app, options)) });
+}));
 
-  res.json({ ok: true, success: true, message: `App '${app.subdomain}' erfolgreich gelöscht.` });
+apiRouter.post('/trash', requireAuth, route(async (req, res) => {
+  const apps = trash.put(req.body?.apps);
+  res.json({
+    ok: true,
+    message: `${apps.length} ${apps.length === 1 ? 'App liegt' : 'Apps liegen'} im Papierkorb und ${apps.length === 1 ? 'wird' : 'werden'} nach ${config.trashDays} Tagen endgültig gelöscht.`,
+    trashed: apps.map((a) => ({ id: a.id, subdomain: a.subdomain, title: a.title })),
+    trashCount: appDb.countTrash()
+  });
+}));
+
+apiRouter.post('/trash/:identifier/restore', requireAuth, route(async (req, res) => {
+  const { app, renamed, wanted, filesLeft } = await trash.restore(req.params.identifier);
+  let message = `App '${app.subdomain}' ist wieder da.`;
+  if (renamed) message += ` Die Adresse '${wanted}' ist inzwischen vergeben.`;
+  if (!filesLeft) message += ' Ihre Dateien waren schon vorher gelöscht. Lade sie neu hoch.';
+  res.json({ ok: true, message, renamed, app: presentApp(app, viewOptions(req)) });
+}));
+
+apiRouter.delete('/trash/:identifier', requireAuth, route(async (req, res) => {
+  const app = trash.findExact(req.params.identifier);
+  await trash.destroy(app);
+  res.json({ ok: true, message: `App '${app.original_subdomain}' endgültig gelöscht.`, trashCount: appDb.countTrash() });
+}));
+
+apiRouter.delete('/trash', requireAuth, route(async (req, res) => {
+  // "/api/trash/" is what a client sends when the id is missing by mistake. Never empty everything then.
+  if (req.path.endsWith('/')) throw new HttpError(400, 'Die App-ID fehlt.');
+  const { deleted, failed } = await trash.empty();
+  res.status(failed.length ? 500 : 200).json({
+    ok: !failed.length,
+    deleted,
+    failed,
+    trashCount: appDb.countTrash(),
+    ...(failed.length ? { error: `${deleted} gelöscht, ${failed.length} nicht. Versuch es noch einmal.` } : { message: 'Der Papierkorb ist leer.' })
+  });
+}));
+
+// -------------------------------------------------------------
+// 13. Folders, sorting, undo
+// -------------------------------------------------------------
+apiRouter.get('/folders', requireAuth, route(async (req, res) => {
+  res.json({ ok: true, folders: library.listFolders() });
+}));
+
+apiRouter.post('/folders', requireAuth, route(async (req, res) => {
+  res.status(201).json({ ok: true, ...library.addFolder(req.body?.name) });
+}));
+
+apiRouter.patch('/folders/:id', requireAuth, route(async (req, res) => {
+  res.json({ ok: true, ...library.editFolder(req.params.id, req.body || {}) });
+}));
+
+apiRouter.delete('/folders/:id', requireAuth, route(async (req, res) => {
+  const { name, moved, undoId } = library.removeFolder(req.params.id);
+  res.json({ ok: true, moved, undoId, message: `Ordner '${name}' aufgelöst. Die Apps darin liegen auf der Startseite.` });
+}));
+
+apiRouter.post('/organize', requireAuth, route(async (req, res) => {
+  const { changes, undoId } = library.organize(req.body || {});
+  res.json({ ok: true, changes, undoId, folders: library.listFolders() });
+}));
+
+apiRouter.post('/organize/undo', requireAuth, route(async (req, res) => {
+  res.json({ ok: true, ...library.undo(req.body?.id), canUndo: library.canUndo() });
+}));
+
+apiRouter.get('/organize/history', requireAuth, route(async (req, res) => {
+  res.json({ ok: true, history: library.history() });
+}));
+
+// -------------------------------------------------------------
+// 14. Cleanup suggestions and icon names
+// -------------------------------------------------------------
+apiRouter.get('/cleanup', requireAuth, route(async (req, res) => {
+  const candidates = await findCleanupCandidates();
+  res.json({ ok: true, candidates, totalBytes: candidates.reduce((sum, c) => sum + c.sizeBytes, 0) });
+}));
+
+apiRouter.get('/icons', requireAuth, (req, res) => {
+  res.json({ ok: true, icons: iconNames() });
 });
 
 // -------------------------------------------------------------
@@ -677,22 +764,24 @@ apiRouter.delete('/keys/:id', requireAuth, (req, res) => {
 // -------------------------------------------------------------
 // 9. System Info & AI Prompt Helper
 // -------------------------------------------------------------
-apiRouter.get('/info', requireAuth, (req, res) => {
-  const keys = appDb.listApiKeys();
-  const sampleKey = keys.length > 0 ? keys[0].key : '$DEPLOY_TOKEN';
+function buildInfo() {
   const deployUrl = config.rootDomain === 'localhost'
     ? `http://localhost:${config.port}/api/deploy`
     : `https://${config.adminSubdomain ? config.adminSubdomain + '.' : ''}${config.rootDomain}/api/deploy`;
 
-  res.json({
+  return {
     success: true,
     rootDomain: config.rootDomain,
     adminSubdomain: config.adminSubdomain,
     dockerAvailable: dockerService.isAvailable,
     defaultTtl: config.defaultTtl,
     deployEndpoint: deployUrl,
-    sampleApiKey: sampleKey,
+    sampleApiKey: '$DEPLOY_TOKEN', // keys are only stored as hashes
     repo: getVersion().repo, // GitHub-Repo (owner/name) für `npx github:<repo>` im MCP-Panel
     version: getVersion().sha
-  });
+  };
+}
+
+apiRouter.get('/info', requireAuth, (req, res) => {
+  res.json(buildInfo());
 });

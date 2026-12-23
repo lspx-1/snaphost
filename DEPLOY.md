@@ -30,6 +30,7 @@ npx snaphost deploy                                      # Aktueller Ordner (ode
 npx snaphost deploy ./dist --slug mein-spiel             # Build-Ordner mit festem Namen
 npx snaphost deploy . --slug mein-spiel --ttl permanent   # Dauerhafter Link
 npx snaphost deploy . --password geheim                  # Mit Passwortschutz
+npx snaphost deploy . --folder Spiele --title "Mein Spiel" # Ordner und Anzeigename
 
 # Debugging & Wartung:
 npx snaphost logs mein-spiel --tail 150                  # Live-Logs lesen (essentiell bei Fehlern!)
@@ -43,7 +44,9 @@ npx snaphost restart mein-spiel                          # Container neu starten
 npx snaphost rebuild mein-spiel                          # Aus vorhandenen Dateien neu bauen
 npx snaphost rollback mein-spiel                         # Rollback zur vorherigen Version
 npx snaphost stop mein-spiel                             # App anhalten (offline nehmen)
-npx snaphost delete mein-spiel                           # Bereitstellung endgültig löschen
+npx snaphost delete mein-spiel                           # In den Papierkorb legen (--permanent: endgültig)
+npx snaphost trash                                       # Papierkorb anzeigen
+npx snaphost restore mein-spiel                          # Aus dem Papierkorb zurückholen
 npx snaphost list                                        # Alle Apps tabellarisch anzeigen
 ```
 
@@ -174,6 +177,9 @@ Formularfelder beim Upload (`-F "ttl=3d"`, `-F "password=secret"`) überschreibe
 
 - **Automatischer Slug aus Dateiname:** Wird kein `slug` angegeben, leitet SnapHost die Subdomain automatisch aus dem Dateinamen ab (z. B. `mein-spiel.zip` -> `mein-spiel`). Ist die Subdomain bereits belegt, wird automatisch ein Zähler angehängt (`mein-spiel-2`, `mein-spiel-3`), um versehentliches Überschreiben zu verhindern.
 - **Expliziter Slug = In-Place Update:** Wird ein `slug` explizit übergeben und existiert die App bereits, wird sie sofort aktualisiert. SnapHost legt dabei automatisch eine Sicherung der vorherigen Version (`v1`, `v2` …) an, sodass jederzeit ein verlustfreies Rollback möglich ist.
+- **Ordner:** Neue Apps landen automatisch im Ordner verwandter Apps (gleicher Namensanfang vor `-`), sonst vorne auf der Startseite. Mit `folder=Name` beim Upload wählst du ihn selbst, fehlende Ordner werden angelegt. Updates ändern den Ordner nie.
+- **Löschen ist umkehrbar:** Gelöschte Apps liegen 14 Tage im Papierkorb und kommen samt Dateien und Daten zurück. Ihre Adresse ist sofort wieder frei.
+- **Ablauf:** Nach der Laufzeit geht eine App offline. Ihre Dateien bleiben noch 14 Tage, eine neue `ttl` holt sie so lange zurück.
 - **Persistente Datenbank & Speicher (/data):** Docker- und Node.js-Apps haben vollen Zugriff auf ein persistentes Volume unter `/data` bzw. `./data` (Umgebungsvariable `DATA_DIR=/app/data`, `DATABASE_PATH=/app/data/app.db`). Alle darin gespeicherten Daten (wie SQLite `app.db` oder JSON-Dateien) überstehen neue Versionen, Rebuilds und Rollbacks vollständig. Keine Passwörter oder externe Datenbanken nötig!
 - **Fehlerbehandlung:** Antwortet die API mit `ok: false`, enthält `error` die genaue Fehlerursache inklusive Auszug aus dem Build-Log.
 - **Slug-Syntax:** Nur Kleinbuchstaben (`a-z`), Ziffern (`0-9`) und Bindestriche (`-`), min. 3 Zeichen.
@@ -190,8 +196,9 @@ Als `{id}` kann sowohl die Subdomain (Slug) als auch die interne ID übergeben w
 | `POST` | `/api/deploy` | Neues Projekt bereitstellen oder bestehendes in-place aktualisieren |
 | `POST` | `/api/apps/{id}/deploy` | Neue Version gezielt für eine bestehende App hochladen |
 | `GET` | `/api/apps` | Liste aller aktiven Anwendungen und deren Live-Status |
+| `GET` | `/api/home` | Alles für die Startseite in einer Antwort: Apps, Ordner, Papierkorb-Zahl, Info (mit ETag) |
 | `GET` | `/api/apps/{id}` | Detailinformationen, Metadaten und Status einer App |
-| `PATCH` | `/api/apps/{id}` | Einstellungen anpassen (Slug, Titel, TTL, Passwort, Port, Commands, Env) |
+| `PATCH` | `/api/apps/{id}` | Einstellungen anpassen (Slug, Titel, TTL, Passwort, Port, Commands, Env, `folder`, `dock`, `icon`) |
 | `GET` | `/api/apps/{id}/logs` | Vollständige Logs (Build-Logs + Container stdout/stderr). Parameter `?tail=150` |
 | `POST` | `/api/apps/{id}/restart` | Container neu starten / statische Seite reaktivieren |
 | `POST` | `/api/apps/{id}/rebuild` | Docker-Container aus vorhandenen Dateien komplett neu bauen |
@@ -203,7 +210,18 @@ Als `{id}` kann sowohl die Subdomain (Slug) als auch die interne ID übergeben w
 | `GET` | `/api/apps/{id}/data/download` | Alle persistenten Daten (/data) als ZIP herunterladen |
 | `DELETE` | `/api/apps/{id}/data` | Persistente Datenbank & Dateien leeren (Reset) |
 | `GET` | `/api/apps/{id}/deployments` | Versions-Historie mit Dateigrößen und Timestamps abrufen |
-| `DELETE` | `/api/apps/{id}` | Projekt, Archivdateien und Docker-Container endgültig löschen |
+| `DELETE` | `/api/apps/{id}` | In den Papierkorb legen. Mit `?permanent=1` endgültig löschen, inklusive Dateien und Daten |
+| `GET` `POST` | `/api/trash` | Papierkorb ansehen / mehrere Apps hineinlegen (`{"apps": ["a", "b"]}`) |
+| `POST` | `/api/trash/{id}/restore` | App zurückholen. Ist die Adresse vergeben, wird es `name-2` |
+| `DELETE` | `/api/trash/{id}` und `/api/trash` | Eine App bzw. alles im Papierkorb endgültig löschen |
+| `GET` `POST` | `/api/folders` | Ordner auflisten / anlegen (`{"name": "Spiele"}`) |
+| `PATCH` `DELETE` | `/api/folders/{id}` | Ordner umbenennen oder verschieben / auflösen (Apps wandern auf die Startseite) |
+| `POST` | `/api/organize` | Viele Apps auf einmal sortieren, alles oder nichts (siehe unten) |
+| `POST` | `/api/organize/undo` | Letzte Änderung zurücknehmen, mit `{"id": "lay_…"}` genau diese |
+| `GET` | `/api/organize/history` | Die letzten 50 Änderungen |
+| `GET` | `/api/cleanup` | Vorschläge für überflüssige Apps mit Gründen und Sicherheit. Löscht nichts |
+| `GET` | `/api/icons` | Namen der Zeichen für App-Symbole |
+| `GET` `POST` | `/api/apps/{id}/preview/{small,large,phone}` und `/api/apps/{id}/preview` | Vorschaubild abrufen / neu aufnehmen |
 
 *(Hinweis: Alle Routen sind synonym auch unter `/api/sites/...` erreichbar).*
 
@@ -268,8 +286,20 @@ curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/apps/mein-spiel/restart" \
 curl -sS -O -J -H "Authorization: Bearer DEIN_API_KEY" "https://DEINE_SNAPHOST_DOMAIN/api/apps/mein-spiel/download"
 ```
 
-### Löschen:
+### Sortieren:
+```bash
+curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/organize" \
+  -H "Authorization: Bearer DEIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"reason": "Nach Themen", "moves": [{"app": "mein-spiel", "folder": "Spiele"}, {"app": "mathe-quiz", "folder": "Schule", "title": "Mathe-Quiz"}]}'
+```
+Weitere Felder je App: `position` (kleiner = weiter vorne), `dock` (höchstens 6 Apps), `icon`. Dazu `folders` (`[{"name": "Alt", "rename": "Neu"}]`), `removeEmptyFolders` und `dryRun`. Die Antwort enthält `changes` (lesbar) und `undoId`.
+
+### Löschen (in den Papierkorb) und zurückholen:
 ```bash
 curl -sS -X DELETE "https://DEINE_SNAPHOST_DOMAIN/api/apps/mein-spiel" \
+  -H "Authorization: Bearer DEIN_API_KEY"
+
+curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/trash/mein-spiel/restore" \
   -H "Authorization: Bearer DEIN_API_KEY"
 ```

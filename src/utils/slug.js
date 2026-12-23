@@ -29,6 +29,14 @@ export function generateSlug() {
 }
 
 /**
+ * True for names made by generateSlug(): "swift-falcon-42" and "swift-fox-11" are not related
+ */
+export function isRandomSlug(slug) {
+  const m = /^([a-z]+)-([a-z]+)-\d{2}$/.exec(slug || '');
+  return !!m && adjectives.includes(m[1]) && nouns.includes(m[2]);
+}
+
+/**
  * Check if a subdomain is reserved by the system
  */
 export function isReservedSubdomain(subdomain) {

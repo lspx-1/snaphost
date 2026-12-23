@@ -38,6 +38,20 @@ export const config = {
   // Janitor / TTL
   cleanupIntervalMs: parseInt(process.env.CLEANUP_INTERVAL_MS || '60000', 10), // 1 min
   defaultTtl: process.env.DEFAULT_TTL || '24h',
+  trashDays: Math.max(1, parseInt(process.env.TRASH_DAYS || '14', 10) || 14), // Papierkorb wird danach endgültig geleert
+
+  // Vorschaubilder (Chrome lokal oder, wenn keins da ist, als Docker-Container)
+  previewsDir: path.resolve(process.env.DATA_DIR || path.join(rootDir, 'data'), 'previews'),
+  previewsEnabled: !/^(off|0|false|no|aus)$/i.test((process.env.PREVIEWS || '').trim()),
+  previewConcurrency: Math.min(4, Math.max(1, parseInt(process.env.PREVIEW_CONCURRENCY || '2', 10) || 2)),
+  previewTimeoutMs: Math.max(10, parseInt(process.env.PREVIEW_TIMEOUT_S || '90', 10) || 90) * 1000, // Obergrenze je Projekt
+  previewMemoryLimit: Math.max(512, parseInt(process.env.PREVIEW_MEMORY_MB || '1024', 10) || 1024) * 1024 * 1024,
+  // Leer: SnapHost baut sich aus chromedp/headless-shell selbst ein kleines Image mit Schriften
+  previewImage: (process.env.PREVIEW_IMAGE || '').trim(),
+  chromePath: (process.env.CHROME_PATH || '').trim(),
+
+  // Eigene Hintergründe der Startseite
+  wallpapersDir: path.resolve(process.env.DATA_DIR || path.join(rootDir, 'data'), 'waende'),
 
   // Limits
   maxUploadSizeBytes: parseInt(process.env.MAX_UPLOAD_SIZE_MB || '250', 10) * 1024 * 1024 // 250 MB

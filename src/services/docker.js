@@ -252,6 +252,18 @@ ${singleStartCmd}
     }
   }
 
+  /** Port the app listens on inside its container, or null */
+  async getExposedPort(containerIdOrName) {
+    if (!this.isAvailable || !containerIdOrName) return null;
+    try {
+      const inspect = await this.docker.getContainer(containerIdOrName).inspect();
+      const bound = Object.keys(inspect.HostConfig?.PortBindings || inspect.NetworkSettings?.Ports || {});
+      return parseInt(bound[0], 10) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /**
    * Stop and remove container
    */

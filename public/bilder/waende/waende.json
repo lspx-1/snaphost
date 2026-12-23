@@ -1,0 +1,191 @@
+{
+ "serverstadt": {
+  "quelle": "4-66a3df5477eb",
+  "quer": {
+   "datei": "serverstadt-quer.avif",
+   "v": "dd7e7a2dab",
+   "bytes": 186587,
+   "schwarz": 0.634
+  },
+  "hoch": {
+   "datei": "serverstadt-hoch.avif",
+   "v": "38f1758e10",
+   "bytes": 150682,
+   "schwarz": 0.774
+  },
+  "kachel": {
+   "datei": "serverstadt-kachel.avif",
+   "v": "bd4d2883e8",
+   "bytes": 13839,
+   "schwarz": 0.609
+  }
+ },
+ "startspur": {
+  "quelle": "4-498cbc7286b2",
+  "quer": {
+   "datei": "startspur-quer.avif",
+   "v": "fe0e7ed4f9",
+   "bytes": 41072,
+   "schwarz": 0.752
+  },
+  "hoch": {
+   "datei": "startspur-hoch.avif",
+   "v": "9dbf41622c",
+   "bytes": 26336,
+   "schwarz": 0.686
+  },
+  "kachel": {
+   "datei": "startspur-kachel.avif",
+   "v": "330aa68a13",
+   "bytes": 4201,
+   "schwarz": 0.751
+  }
+ },
+ "nachthuegel": {
+  "quelle": "4-53781cce8b73",
+  "quer": {
+   "datei": "nachthuegel-quer.avif",
+   "v": "1974453058",
+   "bytes": 83752,
+   "schwarz": 0.801
+  },
+  "hoch": {
+   "datei": "nachthuegel-hoch.avif",
+   "v": "915063fb58",
+   "bytes": 98505,
+   "schwarz": 0.771
+  },
+  "kachel": {
+   "datei": "nachthuegel-kachel.avif",
+   "v": "83ea052563",
+   "bytes": 7100,
+   "schwarz": 0.788
+  }
+ },
+ "erdrand": {
+  "quelle": "4-afacc9d4f137",
+  "quer": {
+   "datei": "erdrand-quer.avif",
+   "v": "b828ca1504",
+   "bytes": 240302,
+   "schwarz": 0.82
+  },
+  "hoch": {
+   "datei": "erdrand-hoch.avif",
+   "v": "12c4ee32a2",
+   "bytes": 185625,
+   "schwarz": 0.851
+  },
+  "kachel": {
+   "datei": "erdrand-kachel.avif",
+   "v": "999d1994cd",
+   "bytes": 13399,
+   "schwarz": 0.752
+  }
+ },
+ "ringe": {
+  "quelle": "4-7d03549b8a03",
+  "quer": {
+   "datei": "ringe-quer.avif",
+   "v": "fdbb4d5b5a",
+   "bytes": 239464,
+   "schwarz": 0.651
+  },
+  "hoch": {
+   "datei": "ringe-hoch.avif",
+   "v": "2918defeab",
+   "bytes": 247817,
+   "schwarz": 0.615
+  },
+  "kachel": {
+   "datei": "ringe-kachel.avif",
+   "v": "2bc433b8c3",
+   "bytes": 13539,
+   "schwarz": 0.59
+  }
+ },
+ "polarlicht": {
+  "quelle": "4-c06dea067d13",
+  "quer": {
+   "datei": "polarlicht-quer.avif",
+   "v": "89bfc8041d",
+   "bytes": 132345,
+   "schwarz": 0.534
+  },
+  "hoch": {
+   "datei": "polarlicht-hoch.avif",
+   "v": "947318880c",
+   "bytes": 126292,
+   "schwarz": 0.522
+  },
+  "kachel": {
+   "datei": "polarlicht-kachel.avif",
+   "v": "132e28eb4b",
+   "bytes": 13640,
+   "schwarz": 0.451
+  }
+ },
+ "punktwellen": {
+  "quelle": "4-8980a4c0be4b",
+  "quer": {
+   "datei": "punktwellen-quer.avif",
+   "v": "0ac73b0d43",
+   "bytes": 247264,
+   "schwarz": 0.527
+  },
+  "hoch": {
+   "datei": "punktwellen-hoch.avif",
+   "v": "2f2f3abf26",
+   "bytes": 242325,
+   "schwarz": 0.768
+  },
+  "kachel": {
+   "datei": "punktwellen-kachel.avif",
+   "v": "08acfe8bee",
+   "bytes": 13163,
+   "schwarz": 0.416
+  }
+ },
+ "seide": {
+  "quelle": "4-9d3993d3ffdd",
+  "quer": {
+   "datei": "seide-quer.avif",
+   "v": "152bce86ef",
+   "bytes": 47540,
+   "schwarz": 0.577
+  },
+  "hoch": {
+   "datei": "seide-hoch.avif",
+   "v": "3ea3c0b081",
+   "bytes": 39696,
+   "schwarz": 0.595
+  },
+  "kachel": {
+   "datei": "seide-kachel.avif",
+   "v": "bce2b5eaed",
+   "bytes": 9509,
+   "schwarz": 0.537
+  }
+ },
+ "tiefsee": {
+  "quelle": "4-425040fd2f23",
+  "quer": {
+   "datei": "tiefsee-quer.avif",
+   "v": "3388ff77e0",
+   "bytes": 238834,
+   "schwarz": 0.539
+  },
+  "hoch": {
+   "datei": "tiefsee-hoch.avif",
+   "v": "0b56aab795",
+   "bytes": 230229,
+   "schwarz": 0.509
+  },
+  "kachel": {
+   "datei": "tiefsee-kachel.avif",
+   "v": "a2e18d5ef4",
+   "bytes": 13302,
+   "schwarz": 0.419
+  }
+ }
+}

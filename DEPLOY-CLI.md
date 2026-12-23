@@ -23,6 +23,9 @@ npx snaphost deploy
 # Gezielt den Build-Ordner mit Subdomain und dauerhafter Laufzeit bereitstellen:
 npx snaphost deploy ./dist --slug mein-projekt --ttl permanent
 
+# Ordner und Anzeigename festlegen (fehlt der Ordner, wird er angelegt):
+npx snaphost deploy ./dist --slug mein-projekt --folder Spiele --title "Mein Projekt"
+
 # Optional mit HTTP Basic Auth Passwortschutz:
 npx snaphost deploy ./dist --slug mein-projekt --password geheim
 ```
@@ -81,8 +84,13 @@ npx snaphost stop mein-projekt
 # Angehaltene App wieder online schalten:
 npx snaphost start mein-projekt
 
-# Bereitstellung endgültig löschen:
+# In den Papierkorb legen (bleibt 14 Tage), ansehen, zurückholen:
 npx snaphost delete mein-projekt
+npx snaphost trash
+npx snaphost restore mein-projekt
+
+# Endgültig löschen, inklusive gespeicherter Daten (aus dem Papierkorb mit der ID aus `snaphost trash`):
+npx snaphost delete mein-projekt --permanent
 
 # Alle aktiven Bereitstellungen auflisten:
 npx snaphost list
@@ -214,14 +222,21 @@ claude mcp add snaphost -s user --transport http https://DEINE_SNAPHOST_DOMAIN/m
 
 > claude.ai im Browser unterstützt bei eigenen Connectoren nur OAuth – dafür ist der Remote-Endpunkt (noch) nicht ausgelegt.
 
+### Sortieren und aufräumen lassen
+Sag deinem Agenten einfach: „Sortier das mal und lösch das unnötige Zeug.“ Er sortiert alles in einem Schritt (mit `undo_organize` umkehrbar), nennt dir die überflüssigen Apps mit Gründen und legt sie erst nach deinem Ja in den Papierkorb.
+
 ### Verfügbare Tools
 | Tool | Zweck |
 | --- | --- |
 | `deploy` | Projekt hochladen (`path` nur lokal, `files`, `html`), gibt die URL zurück. Bestehender `slug` → Update |
 | `list_apps`, `get_app` | Übersicht, Details & Versionsverlauf |
 | `get_logs` | Build-/Container-Logs (erste Anlaufstelle bei Fehlern) |
-| `update_app` | Subdomain, TTL, Titel, Passwort, SPA ändern |
+| `update_app` | Subdomain, TTL, Titel, Passwort, SPA, Ordner ändern |
+| `list_folders`, `organize_apps`, `undo_organize` | Startbildschirm ansehen, viele Apps in einem Schritt sortieren, zurücknehmen |
+| `find_cleanup_candidates` | Überflüssige Apps mit Gründen vorschlagen (löscht nichts) |
+| `trash_apps`, `list_trash`, `restore_apps` | Papierkorb: hineinlegen, ansehen, zurückholen |
+| `list_icons`, `refresh_preview` | Zeichen für Symbole, Vorschaubild neu aufnehmen |
 | `restart_app`, `stop_app`, `rebuild_app`, `rollback_app` | Lifecycle |
 | `get_data`, `query_table`, `reset_data` | Persistentes `/data`-Volume & SQLite |
-| `delete_app` | Endgültig löschen |
+| `delete_app` | In den Papierkorb legen, nur mit `permanent: true` endgültig löschen |
 | `pull_source` | Quellcode herunterladen & entpacken (nur lokal) |

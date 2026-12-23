@@ -249,6 +249,8 @@ async function cmdDeploy(args, flags) {
   if (flags.spa) formData.append('spa', 'true');
   if (flags.password) formData.append('password', flags.password);
   if (flags.port) formData.append('port', flags.port);
+  if (flags.title) formData.append('title', flags.title);
+  if (flags.folder) formData.append('folder', flags.folder);
 
   try {
     const res = await fetch(`${server}/api/deploy`, {
@@ -270,6 +272,7 @@ async function cmdDeploy(args, flags) {
     console.log(`🏷️  Subdomain:    ${data.subdomain}`);
     console.log(`⚙️  Typ:          ${data.type}`);
     console.log(`🔢 Version:      v${data.version}`);
+    if (data.folder) console.log(`📁 Ordner:       ${data.folder}`);
     console.log(`⏱️  Gültig bis:   ${data.expiresAt ? new Date(data.expiresAt).toLocaleString() : 'Dauerhaft (Permanent)'}`);
     console.log('======================================================\n');
     console.log(`Live-Logs ansehen:   snaphost logs ${data.subdomain}`);
@@ -375,6 +378,7 @@ async function cmdStatus(args, flags) {
     console.log(`• Subdomain:    ${app.subdomain}`);
     console.log(`• Titel:        ${app.title || app.subdomain}`);
     console.log(`• Status:       ${app.status} (Live: ${app.liveStatus || app.status})`);
+    console.log(`• Ordner:       ${app.folder || 'Startseite'}`);
     console.log(`• Typ:          ${app.type}`);
     console.log(`• Version:      v${app.version || 1}`);
     console.log(`• URL:          ${app.url}`);
@@ -403,6 +407,7 @@ async function cmdList(args, flags) {
     console.log(`\n📋 Aktive Bereitstellungen auf ${server} (${apps.length}):\n`);
     const rows = apps.map(a => ({
       Slug: a.subdomain,
+      Ordner: a.folder || '',
       Typ: a.type,
       Status: a.status,
       Ver: `v${a.version || 1}`,
@@ -524,23 +529,65 @@ async function cmdDelete(args, flags) {
   const { server, token } = resolveCredentials(flags);
   const identifier = args[0];
   if (!identifier) {
-    console.error('❌ Bitte Subdomain oder App-ID angeben: snaphost delete <slug>');
+    console.error('❌ Bitte Subdomain oder App-ID angeben: snaphost delete <slug> [--permanent]');
     process.exit(1);
   }
 
   try {
-    const res = await fetch(`${server}/api/apps/${identifier}`, {
+    const res = await fetch(`${server}/api/apps/${encodeURIComponent(identifier)}${flags.permanent ? '?permanent=1' : ''}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` }
     });
     const data = await res.json();
     if (data.success || data.ok) {
-      console.log(`✓ App '${identifier}' endgültig gelöscht.`);
+      console.log(`✓ ${data.message}`);
+      if (!data.permanent) console.log(`  Zurückholen: snaphost restore ${identifier}`);
     } else {
       console.error(`❌ ${data.error || 'Fehler beim Löschen'}`);
     }
   } catch (err) {
     console.error(`❌ Fehler: ${err.message}`);
+  }
+}
+
+async function cmdTrash(args, flags) {
+  const { server, token } = resolveCredentials(flags);
+  try {
+    const res = await fetch(`${server}/api/trash`, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Papierkorb nicht lesbar');
+    if (!data.apps.length) {
+      console.log('Der Papierkorb ist leer.');
+      return;
+    }
+    console.table(data.apps.map(a => ({ Slug: a.subdomain, ID: a.id, Titel: a.title, 'Tage übrig': a.daysLeft })));
+    console.log('Zurückholen:         snaphost restore <slug>');
+    console.log('Endgültig löschen:   snaphost delete <ID> --permanent');
+  } catch (err) {
+    console.error(`❌ Fehler: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+async function cmdRestore(args, flags) {
+  const { server, token } = resolveCredentials(flags);
+  const identifier = args[0];
+  if (!identifier) {
+    console.error('❌ Bitte Subdomain oder App-ID angeben: snaphost restore <slug>');
+    process.exit(1);
+  }
+  try {
+    const res = await fetch(`${server}/api/trash/${encodeURIComponent(identifier)}/restore`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'Wiederherstellen fehlgeschlagen');
+    console.log(`✓ ${data.message}`);
+    console.log(`🌐 URL: ${data.app.url}`);
+  } catch (err) {
+    console.error(`❌ Fehler: ${err.message}`);
+    process.exit(1);
   }
 }
 
@@ -709,7 +756,9 @@ BEFEHLE:
   rollback <slug>    Sofortiges Rollback zur vorherigen Version
   stop <slug>        App / Container anhalten (offline nehmen)
   start <slug>       Angehaltene App wieder online schalten
-  delete <slug>      Bereitstellung endgültig löschen (Alias: rm)
+  delete <slug>      App in den Papierkorb legen (Alias: rm), mit --permanent endgültig löschen
+  trash              Papierkorb anzeigen
+  restore <slug>     App aus dem Papierkorb zurückholen
   open <slug>        App-URL direkt im Standardbrowser öffnen
   login              API-Token & Server einmalig sicher lokal abspeichern
   logout             Gespeicherte Zugangsdaten löschen
@@ -719,6 +768,8 @@ BEFEHLE:
 FLAGS:
   --slug <name>      Wunsch-Subdomain festlegen (Standard: abgeleitet aus Ordner/Datei)
   --ttl <dauer>      Gültigkeitsdauer: 1h, 6h, 24h, 7d, 30d, permanent (Standard: 24h)
+  --title <name>     Anzeigename in der Oberfläche
+  --folder <ordner>  Ordner für eine neue App (fehlt er, wird er angelegt)
   --type <typ>       static, docker, node, auto (Standard: auto)
   --spa              Aktiviert Single-Page-App 404 Fallback
   --password <pw>    HTTP Basic Auth Passwortschutz aktivieren
@@ -740,6 +791,8 @@ BEISPIELE:
 // -------------------------------------------------------------
 // Argument & Flag Parser
 // -------------------------------------------------------------
+const SWITCHES = new Set(['spa', 'permanent']); // stehen allein, das nächste Wort gehört nicht dazu
+
 async function main() {
   const rawArgs = process.argv.slice(2);
   const command = rawArgs[0];
@@ -751,7 +804,7 @@ async function main() {
     if (arg.startsWith('--')) {
       const key = arg.slice(2);
       const next = rawArgs[i + 1];
-      if (next && !next.startsWith('--')) {
+      if (next && !next.startsWith('--') && !SWITCHES.has(key)) {
         flags[key] = next;
         i++;
       } else {
@@ -814,6 +867,12 @@ async function main() {
     case 'delete':
     case 'rm':
       await cmdDelete(positional, flags);
+      break;
+    case 'trash':
+      await cmdTrash(positional, flags);
+      break;
+    case 'restore':
+      await cmdRestore(positional, flags);
       break;
     case 'open':
       await cmdOpen(positional, flags);

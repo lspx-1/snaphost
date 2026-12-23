@@ -59,9 +59,20 @@ WEB2/
 │   └── snaphost.js       # Offizielles SnapHost CLI-Tool (deploy, logs, status, restart, etc.)
 │
 ├── public/               # Frontend (Dashboard SPA)
-│   ├── index.html        # Modernes Dashboard mit Karten- & Tabellenansicht, Modals, Tabs
-│   ├── app.js            # Frontend-Logik (Uploads, Live-Logs, QR-Codes, Fullpage-Preview, Prompts)
-│   ├── style.css         # Minimalistisches Dark-Mode UI im Vercel/Linear-Design
+│   ├── index.html        # Startseite im Launcher-Stil (Gerüst, den Rest zeichnen die Module)
+│   ├── launcher.css      # Startseite, Ordner, Suche, Aufräumen, Papierkorb, Menüs (hell und dunkel)
+│   ├── projekt.css       # Projekt, Hochladen, Einstellungen, Anmelden
+│   ├── bilder/           # Schrift und Hintergründe, selbst gehostet; waende/ + waende.json: OLED-Motive (AVIF, quer, hoch, Kachel); quellen.html + OFL.txt: Bildquellen und Lizenzen, bei neuen Motiven ergänzen
+│   ├── js/               # Native ES-Module ohne Build
+│   │   ├── start.js      # Einstieg: Klicks, Tasten, Dateien ablegen, Anmelden
+│   │   ├── zustand.js    # Geladene Daten, sofortige Änderungen, Rückgängig
+│   │   ├── home.js, ordner.js, ziehen.js, auswahl.js   # Startseite, Ordner, Sortieren
+│   │   ├── suche.js, aufraeumen.js, papierkorb.js
+│   │   ├── projekt.js, blaetter.js, projekt-einstellungen.js, symbolwahl.js
+│   │   ├── hochladen.js, zip.js, einstellungen.js, zugang.js, anmelden.js
+│   │   ├── wand.js, aussehen.js   # Hintergrund und Hell/Dunkel anzeigen, Reiter „Aussehen“ mit eigenen Bildern
+│   │   ├── blaettern.js           # Hintergründe im Vollbild hinter der echten Startseite durchblättern
+│   │   └── ebenen.js, teile.js, symbole.js, glyphs.js, api.js, werkzeug.js, qr.js
 │   └── setup-guide.html  # Interaktive Schritt-für-Schritt Einrichtungsanleitung
 │
 ├── src/                  # Backend Quellcode
@@ -72,6 +83,7 @@ WEB2/
 │   │
 │   ├── routes/
 │   │   ├── api.js        # REST API (/api/deploy, /api/apps, /api/apps/:id/*)
+│   │   ├── wallpapers.js # Hintergründe: Liste, Wahl, eigene Bilder
 │   │   └── auth.js       # Admin Authentifizierung & Session Cookies
 │   │
 │   ├── services/
@@ -79,10 +91,19 @@ WEB2/
 │   │   ├── docker.js     # Dockerode Wrapper: Dockerfile-Gen, Image-Build, Port-Mapping
 │   │   ├── proxy.js      # Reverse Proxy für HTTP & WebSockets zu Docker-Containern
 │   │   ├── static.js     # Statischer Dateiserver mit ETag, Range-Requests & SPA Fallback
-│   │   └── janitor.js    # Hintergrund-Cronjob zur automatischen Löschung abgelaufener Apps
+│   │   ├── library.js    # Ordner, Plätze, Dock, Symbole; organize mit Rückgängig, Ordnerwahl für neue Apps
+│   │   ├── trash.js      # Papierkorb: hinein, zurück, endgültig löschen
+│   │   ├── cleanup.js    # Vorschläge, welche Apps überflüssig sind (löscht nie selbst)
+│   │   ├── storage.js    # App-Ordner, Speicherverbrauch, gespeicherte Daten
+│   │   ├── view.js       # Datenbankzeile → App-Objekt für API und Oberfläche, Live-Status aller Container
+│   │   ├── previews.js   # Vorschaubilder: Warteschlange, Ablage (mit chrome.js und aufnahme.js)
+│   │   ├── wallpapers.js # Hintergründe: Wahl und Liste in settings, eigene Bilder in data/waende
+│   │   └── janitor.js    # Hintergrunddienst: Ablauf, Papierkorb leeren, Größen messen
 │   │
 │   ├── utils/
-│   │   └── slug.js       # Subdomain-Generierung, Dateinamen-Extraktion & Kollisionsschutz
+│   │   ├── slug.js       # Subdomain-Generierung, Dateinamen-Extraktion & Kollisionsschutz
+│   │   ├── image.js      # Bildart und Maße aus dem Dateiinhalt (PNG, JPEG, WebP, AVIF)
+│   │   └── lock.js       # Langsame Arbeiten an einer App streng nacheinander
 │   │
 │   └── scripts/
 │       ├── deploy.ps1    # PowerShell Upload-Skript für Entwickler & KI
@@ -90,6 +111,7 @@ WEB2/
 │
 └── data/                 # Persistente Server-Daten (in .gitignore)
     ├── snaphost.db       # SQLite Datenbank
+    ├── waende/           # Eigene Hintergründe
     └── apps/             # Bereitgestellte Anwendungen ({app_id}/content, /versions)
 ```
 
@@ -130,6 +152,26 @@ WEB2/
 * In `deploy.json` schreiben viele KIs `"type": "node"`.
 * In `src/services/deployer.js` werden `"node"`, `"nodejs"` und `"container"` automatisch zu `"docker"` normalisiert, wodurch zuverlässig der Docker-Build und Containerstart angestoßen wird.
 
+### F. Ordner, Sortieren und Rückgängig
+* Tabelle `folders` und die Spalten `folder_id`, `position`, `dock`, `icon` in `apps`. Kleinere `position` steht weiter vorne, Zwischenwerte sind erlaubt.
+* Jede Änderung läuft in `library.js` durch eine Transaktion: Stand vorher lesen, ändern, Unterschied als Eintrag in `layout_snapshots` speichern (die letzten 50).
+* Rückgängig dreht nur zurück, was die Änderung gemacht hat und was seitdem niemand noch einmal geändert hat. Neue Apps, spätere Umzüge und neue Namen überleben. Rückgängig vom Rückgängig stellt die Änderung wieder her.
+* Neue Apps: angegebener Ordner, sonst der Ordner mit den meisten Apps mit gleichem Namensanfang (`halfkey-stellar` zu `halfkey`), sonst vorne auf der Startseite. Allgemeine Anfänge wie `test-` und Zufallsnamen zählen nicht. Updates ändern den Ordner nie.
+
+### G. Löschen, Papierkorb und Ablauf
+* Löschen setzt nur `deleted_at` und gibt die Adresse frei (`subdomain` wird `~<id>`, der alte Name steht in `original_subdomain`). Der Container wird gestoppt, Dateien, Versionen und Daten bleiben.
+* Wiederherstellen startet den Container wieder oder baut ihn neu, falls es ihn nicht mehr gibt. Ist die Adresse vergeben, wird es `name-2`.
+* Nach `TRASH_DAYS` (Standard 14) löscht der Janitor endgültig.
+* Abgelaufene Apps gehen sofort offline, ihre Dateien bleiben ebenfalls `TRASH_DAYS` lang. So lange holt eine neue Laufzeit oder ein Neustart sie zurück.
+* Builds, Updates, Rollback, Papierkorb und Ablauf derselben App laufen über `withAppLock` nacheinander. Ein fertiger Build kann so nie in eine gelöschte App hineinlaufen.
+* Ein Update wird erst neben der laufenden Version entpackt und dann getauscht. Eine kaputte ZIP ändert nichts.
+* Dateien und Datenbank wechseln bei Update und Rollback zusammen (`swapContent` in `deployer.js`), noch vor dem Bauen. Endet SnapHost mitten im Bauen, stimmt die Versionsnummer trotzdem, und die App steht nach dem Start auf „Bitte neu bauen“.
+* Jede Version merkt sich ihre Art (`deployments.type`). Ein Rollback stellt sie mit zurück, sonst läge der Quellcode einer Server-App offen im Netz.
+* Steht ein Name online und im Papierkorb, verlangt endgültiges Löschen die App-ID.
+
+### H. Passwörter und Agenten
+* Antworten an API-Schlüssel enthalten statt des Seitenpassworts nur `(gesetzt)`. Das Klartextpasswort sieht nur die angemeldete Oberfläche. Kommt `(gesetzt)` bei einem Update zurück, bleibt das Passwort, wie es ist.
+
 ---
 
 ## 4. Häufige Arbeitsbefehle für Entwicklung & Wartung
@@ -139,10 +181,8 @@ WEB2/
 # Abhängigkeiten installieren
 npm install
 
-# Test-Suite ausführen (prüft DB, Slugs, Rollbacks, Berechtigungen)
-node scratch/test_full_suite.js
-node scratch/test_slug_derivation.js
-node scratch/test_deploy_routes.js
+# Tests ausführen (eigener Server auf Port 4351, nachgebautes Docker, ohne Chrome)
+npm test
 
 # Änderungen committen & pushen
 git add .
@@ -165,6 +205,18 @@ systemctl restart snaphost
 systemctl status snaphost
 journalctl -u snaphost -f
 ```
+
+#### Zurück auf eine Fassung ohne Papierkorb (vor dem Launcher, `f89a980`)
+Der alte Janitor kennt den Papierkorb nicht. Er löscht Apps darin samt Dateien und Daten, sobald ihre Laufzeit endet. Deshalb zuerst den Dienst anhalten und den Apps im Papierkorb die Laufzeit nehmen. Nicht über einen Push zurückgehen, denn dann startet die alte Fassung ohne diesen Schritt.
+```bash
+cd /opt/snaphost
+systemctl stop snaphost
+cp data/snaphost.db data/snaphost-vor-rueckweg.db
+node -e 'const { DatabaseSync } = require("node:sqlite"); const r = new DatabaseSync("data/snaphost.db").prepare("UPDATE apps SET expires_at = NULL WHERE deleted_at IS NOT NULL").run(); console.log(r.changes + " Apps im Papierkorb gesichert")'
+git reset --hard f89a980
+systemctl start snaphost
+```
+Die alte Oberfläche zeigt Apps aus dem Papierkorb als `~app_…`. Dort nicht löschen. Der nächste Push auf `main` bringt den Server wieder nach vorn.
 
 ---
 

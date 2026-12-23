@@ -3,9 +3,87 @@ import path from 'path';
 import crypto from 'crypto';
 import AdmZip from 'adm-zip';
 import { config } from '../config.js';
-import { appDb } from '../db.js';
+import { appDb, tx } from '../db.js';
+import { HttpError } from '../utils/errors.js';
+import { withAppLock } from '../utils/lock.js';
 import { generateSlug, sanitizeSubdomain, extractBaseSlug, resolveUniqueSlug } from '../utils/slug.js';
 import { dockerService } from './docker.js';
+import { library } from './library.js';
+import { previews } from './previews.js';
+import { hasContent, sizes } from './storage.js';
+import { parseJson, PASSWORD_MASK } from './view.js';
+
+const MAX_TTL_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+/** Move a directory over another one. Falls back to copying when files are still open (Windows). */
+function moveDir(from, to) {
+  fs.rmSync(to, { recursive: true, force: true });
+  try {
+    fs.renameSync(from, to);
+  } catch (_) {
+    fs.cpSync(from, to, { recursive: true });
+    fs.rmSync(from, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Put newDir online and keep the current files as versions/v{current}. `save` writes the new version to the
+ * database in the same step: either both change or neither, else the next update would overwrite the real backup.
+ */
+function swapContent(app, newDir, save) {
+  const appDir = path.join(config.appsDir, app.id);
+  const contentDir = path.join(appDir, 'content');
+  const backupDir = path.join(appDir, 'versions', `v${app.version || 1}`);
+  let backedUp = false;
+  try {
+    tx(() => {
+      save();
+      fs.mkdirSync(path.dirname(backupDir), { recursive: true });
+      if (fs.existsSync(contentDir)) {
+        moveDir(contentDir, backupDir);
+        backedUp = true;
+      }
+      moveDir(newDir, contentDir);
+    });
+  } catch (err) {
+    if (backedUp) moveDir(backupDir, contentDir);
+    fs.rmSync(newDir, { recursive: true, force: true });
+    throw new Error(`Der Wechsel ließ sich nicht speichern, die bisherige Version bleibt online: ${err.message}`);
+  }
+}
+
+/** Upload fields must fit into the database before anything is changed. */
+function checkFields({ ttl, title, password, internalPort }) {
+  for (const [name, value] of Object.entries({ ttl, title, password })) {
+    if (value !== undefined && value !== null && !['string', 'number'].includes(typeof value)) throw new HttpError(400, `"${name}" muss Text sein.`);
+  }
+  if (internalPort && !(internalPort > 0 && internalPort < 65536)) throw new HttpError(400, 'Der Port ist ungültig.');
+}
+
+/** "mein-spiel.zip" → "mein-spiel"; the MCP tool sends "_.zip" when there is no name. */
+function titleFromFilename(filename) {
+  const base = String(filename || '').split(/[/\\]/).pop().replace(/\.(zip|html?)$/i, '').trim();
+  return base && base !== '_' ? base : null;
+}
+
+/** New pictures and size after the code of an app has changed. */
+function contentChanged(appId) {
+  previews.enqueue(appId);
+  sizes.refresh(appId);
+}
+
+/** The app as it is now that it is our turn: it may be gone or in the trash by then. */
+function currentApp(appId) {
+  const app = appDb.getAppById(appId);
+  if (!app) throw new HttpError(404, 'Diese App gibt es nicht mehr.');
+  if (app.deleted_at) throw new HttpError(409, `„${app.original_subdomain}“ liegt im Papierkorb. Stell die App zuerst wieder her.`);
+  return app;
+}
+
+/** Port inside the container. Apps from before container_port: ask Docker while the old container still exists. */
+async function containerPort(app) {
+  return app.container_port || await dockerService.getExposedPort(app.container_id) || app.internal_port || 3000;
+}
 
 export const deployerService = {
   /**
@@ -27,7 +105,13 @@ export const deployerService = {
       else if (unit === 'd') ms = amount * 24 * 60 * 60 * 1000;
     }
 
-    return new Date(Date.now() + ms).toISOString();
+    return new Date(Date.now() + Math.min(ms, MAX_TTL_MS)).toISOString();
+  },
+
+  /** Expiry date for an app that goes online again: a date in the past starts anew from its ttl. */
+  renewedExpiry(app) {
+    if (!app.expires_at || Date.parse(app.expires_at) > Date.now()) return app.expires_at;
+    return this.calculateExpiresAt(app.ttl);
   },
 
   /**
@@ -52,7 +136,7 @@ export const deployerService = {
   /**
    * Deploy or Update an Application
    */
-  async deploy({ filePath, originalFilename = '', rawHtml, customSubdomain, ttl, requestedType, title, internalPort, password, spa }) {
+  async deploy({ filePath, originalFilename = '', rawHtml, customSubdomain, ttl, requestedType, title, internalPort, password, spa, folder }) {
     // 1. Check if a custom subdomain was given and if it already exists -> In-Place UPDATE / REDEPLOY
     let existingApp = null;
     let finalSubdomain = null;
@@ -127,16 +211,7 @@ export const deployerService = {
       throw new Error('Keine Datei oder HTML-Inhalt zum Bereitstellen übergeben.');
     }
 
-    // Check for deploy.json manifest
-    let manifest = {};
-    const manifestPath = path.join(contentDir, 'deploy.json');
-    if (fs.existsSync(manifestPath)) {
-      try {
-        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      } catch (err) {
-        console.warn(`[Deployer] Ungültiges deploy.json in ${appId}:`, err.message);
-      }
-    }
+    const manifest = this.readManifest(contentDir, appId);
 
     // Calculate uploaded size
     let sizeBytes = 0;
@@ -153,6 +228,7 @@ export const deployerService = {
     if (appType === 'node' || appType === 'nodejs' || appType === 'container') {
       appType = 'docker';
     }
+    if (appType !== 'docker' && appType !== 'static') appType = this.detectType(contentDir);
 
     const resolvedTtl = ttl || manifest.ttl || config.defaultTtl;
     const expiresAt = this.calculateExpiresAt(resolvedTtl);
@@ -168,9 +244,10 @@ export const deployerService = {
       subdomain: finalSubdomain,
       type: appType,
       status: 'building',
-      title: title || manifest.name || finalSubdomain,
+      title: title || manifest.name || titleFromFilename(originalFilename) || finalSubdomain,
       container_id: null,
       internal_port: resolvedPort,
+      container_port: resolvedPort,
       internal_host: '127.0.0.1',
       created_at: new Date().toISOString(),
       expires_at: expiresAt,
@@ -182,39 +259,51 @@ export const deployerService = {
       start_cmd: startCmd,
       build_cmd: buildCmd,
       env_vars: envVars,
+      size_bytes: sizeBytes,
       meta: { version: 1 }
     };
 
-    appDb.createApp(appRecord);
-    appDb.recordDeployment(appId, 1, sizeBytes);
+    try {
+      if (resolvedPassword === PASSWORD_MASK) throw new HttpError(400, `„${PASSWORD_MASK}“ steht nur für ein gesetztes Passwort. Gib ein echtes Passwort an.`);
+      tx(() => {
+        appDb.createApp({ ...appRecord, ...library.placeNewApp(finalSubdomain, folder) });
+        appDb.recordDeployment(appId, 1, sizeBytes, appType);
+      });
+    } catch (err) {
+      fs.rmSync(appDir, { recursive: true, force: true });
+      throw err;
+    }
 
     if (appType === 'docker') {
-      try {
-        console.log(`[Deployer] Erstelle Docker-Container für ${finalSubdomain}...`);
-        const containerInfo = await dockerService.buildAndRun(appId, contentDir, appRecord.internal_port, {
-          start: startCmd,
-          build: buildCmd,
-          env: envVars
-        });
-        appDb.updateApp(appId, {
-          status: 'running',
-          status_message: null,
-          container_id: containerInfo.containerId,
-          internal_host: containerInfo.internalHost,
-          internal_port: containerInfo.internalPort
-        });
-      } catch (dockerErr) {
-        console.error(`[Deployer] Docker Build fehlgeschlagen für ${appId}:`, dockerErr.message);
-        appDb.updateApp(appId, {
-          status: 'error',
-          status_message: dockerErr.message,
-          meta: { error: dockerErr.message }
-        });
-        throw dockerErr;
-      }
+      await withAppLock(appId, async () => {
+        try {
+          console.log(`[Deployer] Erstelle Docker-Container für ${finalSubdomain}...`);
+          const containerInfo = await dockerService.buildAndRun(appId, contentDir, appRecord.container_port, {
+            start: startCmd,
+            build: buildCmd,
+            env: envVars
+          });
+          appDb.updateApp(appId, {
+            status: 'running',
+            status_message: null,
+            container_id: containerInfo.containerId,
+            internal_host: containerInfo.internalHost,
+            internal_port: containerInfo.internalPort
+          });
+        } catch (dockerErr) {
+          console.error(`[Deployer] Docker Build fehlgeschlagen für ${appId}:`, dockerErr.message);
+          appDb.updateApp(appId, {
+            status: 'error',
+            status_message: dockerErr.message,
+            meta: { error: dockerErr.message }
+          });
+          throw dockerErr;
+        }
+      });
     } else {
       appDb.updateApp(appId, { status: 'running', status_message: null });
     }
+    contentChanged(appId);
 
     return {
       success: true,
@@ -226,59 +315,85 @@ export const deployerService = {
       version: 1,
       status: 'running',
       expiresAt,
-      ttl: resolvedTtl
+      ttl: resolvedTtl,
+      folder: library.folderNames().get(appDb.getAppById(appId)?.folder_id) || null
     };
+  },
+
+  /** Optional deploy.json in the upload. A broken one is ignored. */
+  readManifest(contentDir, appId) {
+    const manifestPath = path.join(contentDir, 'deploy.json');
+    if (!fs.existsSync(manifestPath)) return {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      if (!raw || typeof raw !== 'object') return {};
+      const manifest = {};
+      const text = (v) => typeof v === 'string';
+      const accepted = {
+        name: (v) => text(v) && !!v.trim(),
+        type: text,
+        ttl: (v) => text(v) || typeof v === 'number',
+        port: (v) => Number.isInteger(Number(v)) && Number(v) > 0 && Number(v) < 65536,
+        start: text,
+        build: text,
+        env: (v) => !!v && typeof v === 'object' && !Array.isArray(v),
+        spa: () => true,
+        password: (v) => text(v) || v === null
+      };
+      for (const [key, ok] of Object.entries(accepted)) if (raw[key] !== undefined && ok(raw[key])) manifest[key] = raw[key];
+      if (manifest.port) manifest.port = Number(manifest.port);
+      if (manifest.name) manifest.name = manifest.name.trim().slice(0, 120);
+      return manifest;
+    } catch (err) {
+      console.warn(`[Deployer] Ungültiges deploy.json in ${appId}:`, err.message);
+      return {};
+    }
   },
 
   /**
    * Update an existing deployment with new code (keeps versions for rollback)
    */
-  async updateExistingApp(app, { filePath, originalFilename = '', rawHtml, ttl, requestedType, title, internalPort, password, spa }) {
+  updateExistingApp(app, upload) {
+    return withAppLock(app.id, async () => {
+      const result = await this._update(currentApp(app.id), upload);
+      contentChanged(app.id);
+      return result;
+    });
+  },
+
+  async _update(app, { filePath, originalFilename = '', rawHtml, ttl, requestedType, title, internalPort, password, spa }) {
+    checkFields({ ttl, title, password, internalPort });
     const appId = app.id;
     const appDir = path.join(config.appsDir, appId);
-    const contentDir = path.join(appDir, 'content');
-    const versionsDir = path.join(appDir, 'versions');
-    const currentVersion = app.version || 1;
-    const nextVersion = currentVersion + 1;
+    // After a rollback the higher numbers are taken: never reuse one, its backup would be overwritten
+    const nextVersion = Math.max(app.version || 1, ...appDb.listDeployments(appId).map((d) => d.version)) + 1;
 
-    // 1. Back up current content to versions/v{N}
-    fs.mkdirSync(versionsDir, { recursive: true });
-    const backupVersionDir = path.join(versionsDir, `v${currentVersion}`);
-    if (fs.existsSync(contentDir)) {
-      try {
-        fs.cpSync(contentDir, backupVersionDir, { recursive: true });
-        console.log(`[Deployer] Version v${currentVersion} gesichert für Rollback.`);
-      } catch (cpErr) {
-        console.warn(`[Deployer] Backup-Warnung:`, cpErr.message);
-      }
+    // 1. Unpack next to the live content, so a broken upload changes nothing
+    for (const name of fs.existsSync(appDir) ? fs.readdirSync(appDir) : []) {
+      if (name.startsWith('upload-')) fs.rmSync(path.join(appDir, name), { recursive: true, force: true });
     }
-
-    // 2. Replace content
-    fs.rmSync(contentDir, { recursive: true, force: true });
-    fs.mkdirSync(contentDir, { recursive: true });
+    const uploadDir = path.join(appDir, `upload-${crypto.randomBytes(4).toString('hex')}`);
+    fs.mkdirSync(uploadDir, { recursive: true });
 
     let isHtmlDirect = false;
-    if (rawHtml && typeof rawHtml === 'string') {
-      fs.writeFileSync(path.join(contentDir, 'index.html'), rawHtml, 'utf-8');
-      isHtmlDirect = true;
-    } else if (filePath && (originalFilename.toLowerCase().endsWith('.html') || originalFilename.toLowerCase().endsWith('.htm'))) {
-      fs.copyFileSync(filePath, path.join(contentDir, 'index.html'));
-      isHtmlDirect = true;
-    } else if (filePath) {
-      const zip = new AdmZip(filePath);
-      zip.extractAllTo(contentDir, true);
+    try {
+      if (rawHtml && typeof rawHtml === 'string') {
+        fs.writeFileSync(path.join(uploadDir, 'index.html'), rawHtml, 'utf-8');
+        isHtmlDirect = true;
+      } else if (filePath && /\.html?$/i.test(originalFilename)) {
+        fs.copyFileSync(filePath, path.join(uploadDir, 'index.html'));
+        isHtmlDirect = true;
+      } else if (filePath) {
+        new AdmZip(filePath).extractAllTo(uploadDir, true);
+      } else {
+        throw new Error('Keine Datei übergeben.');
+      }
+    } catch (err) {
+      fs.rmSync(uploadDir, { recursive: true, force: true });
+      throw new Error(`Die Datei ließ sich nicht entpacken, die bisherige Version bleibt online: ${err.message}`);
     }
 
-    // Check for deploy.json manifest
-    let manifest = {};
-    const manifestPath = path.join(contentDir, 'deploy.json');
-    if (fs.existsSync(manifestPath)) {
-      try {
-        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-      } catch (err) {
-        console.warn(`[Deployer] Ungültiges deploy.json in Update für ${appId}:`, err.message);
-      }
-    }
+    const manifest = this.readManifest(uploadDir, appId);
 
     // Calculate uploaded size
     let sizeBytes = 0;
@@ -288,29 +403,35 @@ export const deployerService = {
       sizeBytes = Buffer.byteLength(rawHtml, 'utf-8');
     }
 
-    appDb.recordDeployment(appId, nextVersion, sizeBytes);
-
-    // 3. Determine Type
+    // 2. Determine Type
     let appType = isHtmlDirect ? 'static' : (requestedType || manifest.type || app.type);
     if (!requestedType || requestedType === 'auto') {
-      appType = isHtmlDirect ? 'static' : this.detectType(contentDir);
+      appType = isHtmlDirect ? 'static' : this.detectType(uploadDir);
     }
     if (appType === 'node' || appType === 'nodejs' || appType === 'container') {
       appType = 'docker';
     }
+    if (appType !== 'docker' && appType !== 'static') appType = this.detectType(uploadDir);
 
+    const port = internalPort || manifest.port || (appType === 'docker' ? await containerPort(app) : undefined);
+
+    // 3. Everything about the new version is saved together with its files, before the build: a change made
+    // during the build stays, and after a crash the database still tells which version is there
+    app = appDb.getAppById(appId); // may have changed while we asked for the port
     const updates = {
       type: appType,
       version: nextVersion,
-      status: 'building'
+      status: appType === 'docker' ? 'building' : 'running',
+      status_message: null,
+      expires_at: this.renewedExpiry(app),
+      expired_at: null,
+      container_port: port
     };
 
     if (title || manifest.name) updates.title = title || manifest.name;
-    if (internalPort || manifest.port) updates.internal_port = internalPort || manifest.port;
     if (ttl || manifest.ttl) {
-      const resolvedTtl = ttl || manifest.ttl;
-      updates.ttl = resolvedTtl;
-      updates.expires_at = this.calculateExpiresAt(resolvedTtl);
+      updates.ttl = String(ttl || manifest.ttl);
+      updates.expires_at = this.calculateExpiresAt(updates.ttl);
     }
     if (manifest.start !== undefined) updates.start_cmd = manifest.start;
     if (manifest.build !== undefined) updates.build_cmd = manifest.build;
@@ -318,44 +439,17 @@ export const deployerService = {
     if (spa !== undefined) updates.spa = (spa === true || spa === 'true' || spa === 1);
     else if (manifest.spa !== undefined) updates.spa = manifest.spa;
 
-    if (password !== undefined && password !== '') updates.password = password;
-    else if (manifest.password !== undefined) updates.password = manifest.password;
+    // Agents only ever see the mask. Sent back, it means "as before".
+    const newPassword = password !== undefined && password !== '' ? password : manifest.password;
+    if (newPassword !== undefined && newPassword !== PASSWORD_MASK) updates.password = newPassword === null ? null : String(newPassword);
 
-    // 4. Handle Docker restart/rebuild
-    if (app.type === 'docker' && app.container_id) {
-      await dockerService.stopAndRemove(app.container_id);
-      updates.container_id = null;
-    }
+    swapContent(app, uploadDir, () => {
+      appDb.updateApp(appId, updates);
+      appDb.recordDeployment(appId, nextVersion, sizeBytes, appType);
+    });
 
-    if (appType === 'docker') {
-      try {
-        const port = updates.internal_port || app.internal_port || 3000;
-        const startCmd = updates.start_cmd || app.start_cmd;
-        const buildCmd = updates.build_cmd || app.build_cmd;
-        const envVars = updates.env_vars || (app.env_vars ? JSON.parse(app.env_vars) : null);
-
-        const containerInfo = await dockerService.buildAndRun(appId, contentDir, port, {
-          start: startCmd,
-          build: buildCmd,
-          env: envVars
-        });
-        updates.status = 'running';
-        updates.status_message = null;
-        updates.container_id = containerInfo.containerId;
-        updates.internal_host = containerInfo.internalHost;
-        updates.internal_port = containerInfo.internalPort;
-      } catch (err) {
-        updates.status = 'error';
-        updates.status_message = err.message;
-        appDb.updateApp(appId, updates);
-        throw err;
-      }
-    } else {
-      updates.status = 'running';
-      updates.status_message = null;
-    }
-
-    const updated = appDb.updateApp(appId, updates);
+    // 4. New container, or only remove the old one
+    const updated = await this._runContainer(appId);
 
     return {
       success: true,
@@ -367,7 +461,8 @@ export const deployerService = {
       type: appType,
       status: 'running',
       expiresAt: updated.expires_at,
-      ttl: updated.ttl
+      ttl: updated.ttl,
+      folder: library.folderNames().get(updated.folder_id) || null
     };
   },
 
@@ -375,40 +470,27 @@ export const deployerService = {
    * Rebuild an existing application from its current content
    */
   async rebuild(identifier) {
-    const app = appDb.getAppByIdOrSubdomain(identifier);
-    if (!app) throw new Error(`App '${identifier}' nicht gefunden.`);
+    const found = appDb.getAppByIdOrSubdomain(identifier);
+    if (!found) throw new HttpError(404, `App '${identifier}' nicht gefunden.`);
+    return withAppLock(found.id, async () => {
+      const result = await this._rebuild(currentApp(found.id));
+      contentChanged(found.id);
+      return result;
+    });
+  },
 
-    const appDir = path.join(config.appsDir, app.id);
-    const contentDir = path.join(appDir, 'content');
-
-    if (app.type === 'docker') {
-      if (app.container_id) {
-        await dockerService.stopAndRemove(app.container_id);
-      }
-      const startCmd = app.start_cmd;
-      const buildCmd = app.build_cmd;
-      const envVars = app.env_vars ? JSON.parse(app.env_vars) : null;
-
-      try {
-        const containerInfo = await dockerService.buildAndRun(app.id, contentDir, app.internal_port || 3000, {
-          start: startCmd,
-          build: buildCmd,
-          env: envVars
-        });
-        appDb.updateApp(app.id, {
-          status: 'running',
-          status_message: null,
-          container_id: containerInfo.containerId,
-          internal_host: containerInfo.internalHost,
-          internal_port: containerInfo.internalPort
-        });
-      } catch (err) {
-        appDb.updateApp(app.id, { status: 'error', status_message: err.message });
-        throw err;
-      }
-    } else {
-      appDb.updateApp(app.id, { status: 'running', status_message: null });
-    }
+  async _rebuild(app) {
+    if (!hasContent(app.id)) throw new HttpError(409, 'Die Dateien dieser App sind nicht mehr da. Lade sie neu hoch.');
+    const isDocker = app.type === 'docker';
+    const port = isDocker ? await containerPort(app) : undefined;
+    appDb.updateApp(app.id, {
+      status: isDocker ? 'building' : 'running',
+      status_message: null,
+      expires_at: this.renewedExpiry(appDb.getAppById(app.id)),
+      expired_at: null,
+      container_port: port
+    });
+    await this._runContainer(app.id);
 
     return {
       success: true,
@@ -418,14 +500,47 @@ export const deployerService = {
   },
 
   /**
+   * Remove the old container and, for a docker app, build and start one from the current files and settings.
+   * The outcome is saved with the app, also when it fails. Returns the saved app.
+   */
+  async _runContainer(appId) {
+    const app = appDb.getAppById(appId);
+    if (app.container_id) await dockerService.stopAndRemove(app.container_id);
+    if (app.type !== 'docker') return appDb.updateApp(appId, { container_id: null });
+    try {
+      const container = await dockerService.buildAndRun(appId, path.join(config.appsDir, appId, 'content'), app.container_port, {
+        start: app.start_cmd,
+        build: app.build_cmd,
+        env: parseJson(app.env_vars, null)
+      });
+      return appDb.updateApp(appId, {
+        status: 'running',
+        status_message: null,
+        container_id: container.containerId,
+        internal_host: container.internalHost,
+        internal_port: container.internalPort
+      });
+    } catch (err) {
+      appDb.updateApp(appId, { status: 'error', status_message: err.message, container_id: null });
+      throw err;
+    }
+  },
+
+  /**
    * Rollback an application to its previous version
    */
   async rollback(identifier, targetVersion) {
-    const app = appDb.getAppByIdOrSubdomain(identifier);
-    if (!app) throw new Error(`App '${identifier}' nicht gefunden.`);
+    const found = appDb.getAppByIdOrSubdomain(identifier);
+    if (!found) throw new HttpError(404, `App '${identifier}' nicht gefunden.`);
+    return withAppLock(found.id, async () => {
+      const result = await this._rollback(currentApp(found.id), targetVersion);
+      contentChanged(found.id);
+      return result;
+    });
+  },
 
+  async _rollback(app, targetVersion) {
     const appDir = path.join(config.appsDir, app.id);
-    const contentDir = path.join(appDir, 'content');
     const versionsDir = path.join(appDir, 'versions');
 
     if (!fs.existsSync(versionsDir)) {
@@ -452,48 +567,23 @@ export const deployerService = {
       throw new Error(`Version v${versionToRestore} existiert nicht.`);
     }
 
-    // Replace current content with restored version
-    fs.rmSync(contentDir, { recursive: true, force: true });
-    fs.cpSync(restorePath, contentDir, { recursive: true });
+    if (Number(versionToRestore) === (app.version || 1)) throw new HttpError(400, `Version v${versionToRestore} läuft schon.`);
+    const stagingDir = path.join(appDir, `upload-${crypto.randomBytes(4).toString('hex')}`);
+    fs.cpSync(restorePath, stagingDir, { recursive: true });
+    const type = this.typeOfVersion(app, versionToRestore, stagingDir);
+    const port = type === 'docker' ? await containerPort(app) : undefined;
 
-    // Restart/Rebuild if Docker
-    if (app.type === 'docker') {
-      if (app.container_id) {
-        await dockerService.stopAndRemove(app.container_id);
-      }
-      const startCmd = app.start_cmd;
-      const buildCmd = app.build_cmd;
-      const envVars = app.env_vars ? JSON.parse(app.env_vars) : null;
-
-      try {
-        const containerInfo = await dockerService.buildAndRun(app.id, contentDir, app.internal_port || 3000, {
-          start: startCmd,
-          build: buildCmd,
-          env: envVars
-        });
-        appDb.updateApp(app.id, {
-          version: versionToRestore,
-          status: 'running',
-          status_message: null,
-          container_id: containerInfo.containerId,
-          internal_host: containerInfo.internalHost,
-          internal_port: containerInfo.internalPort
-        });
-      } catch (err) {
-        appDb.updateApp(app.id, {
-          version: versionToRestore,
-          status: 'error',
-          status_message: err.message
-        });
-        throw err;
-      }
-    } else {
-      appDb.updateApp(app.id, {
-        version: versionToRestore,
-        status: 'running',
-        status_message: null
-      });
-    }
+    // The version we are leaving is kept too, so going forward again stays possible
+    swapContent(app, stagingDir, () => appDb.updateApp(app.id, {
+      version: versionToRestore,
+      type,
+      status: type === 'docker' ? 'building' : 'running',
+      status_message: null,
+      expires_at: this.renewedExpiry(appDb.getAppById(app.id)),
+      expired_at: null,
+      container_port: port
+    }));
+    await this._runContainer(app.id);
 
     return {
       success: true,
@@ -502,6 +592,68 @@ export const deployerService = {
       restoredVersion: versionToRestore,
       url: this.formatUrl(app.subdomain)
     };
+  },
+
+  /**
+   * Static or docker? A server app shown as static would give away its source code.
+   * Versions from before this was recorded: look at the files, unless the current type was chosen by hand.
+   */
+  typeOfVersion(app, version, dir) {
+    const recorded = appDb.listDeployments(app.id).find((d) => d.version === Number(version))?.type;
+    if (recorded) return recorded;
+    const detected = this.detectType(path.join(config.appsDir, app.id, 'content')) === app.type;
+    return detected ? this.detectType(dir) : app.type;
+  },
+
+  /** Restart button: container again, or a static page back online. Waits for a build if one is needed. */
+  async restart(identifier) {
+    const found = appDb.getAppByIdOrSubdomain(identifier);
+    if (!found) throw new HttpError(404, 'App nicht gefunden');
+    return withAppLock(found.id, async () => {
+      const app = currentApp(found.id);
+      if (!hasContent(app.id)) throw new HttpError(409, 'Die Dateien dieser App sind nicht mehr da. Lade sie neu hoch.');
+      if (app.type === 'docker' && !(await this._startContainer(app))) {
+        await this._rebuild(app);
+      } else {
+        appDb.updateApp(app.id, { status: 'running', status_message: null, expires_at: this.renewedExpiry(appDb.getAppById(app.id)), expired_at: null });
+      }
+      previews.enqueue(app.id);
+    });
+  },
+
+  /**
+   * Bring an app back online after a restore or a new expiry date. A build that takes minutes
+   * runs in the background (status "building"). Problems end up in the status, never as an error.
+   */
+  async bringOnline(appId) {
+    const app = appDb.getAppById(appId);
+    const updates = { status: 'running', status_message: null, expired_at: null };
+    if (app.type === 'docker') {
+      if (!dockerService.isAvailable) {
+        updates.status = 'error';
+        updates.status_message = 'Docker ist gerade nicht erreichbar. Starte die App neu, sobald Docker wieder läuft.';
+      } else if (!(await this._startContainer(app))) {
+        updates.status = 'building';
+        this.rebuild(appId).catch((err) => console.warn(`[Deployer] Neu bauen von ${app.subdomain} fehlgeschlagen:`, err.message));
+      }
+    }
+    appDb.updateApp(appId, updates);
+  },
+
+  /** Start the existing container. false = there is none any more, it has to be built. */
+  async _startContainer(app) {
+    if (!app.container_id) return false;
+    if (!dockerService.isAvailable) throw new Error('Docker ist gerade nicht erreichbar.');
+    try {
+      await dockerService.restart(app.container_id);
+    } catch (err) {
+      console.warn(`[Deployer] Container von ${app.subdomain} startet nicht, baue neu:`, err.message);
+      return false;
+    }
+    // Docker picks a new host port on every start
+    const endpoint = await dockerService.getContainerEndpoint(app.container_id, app.container_port || app.internal_port);
+    if (endpoint) appDb.updateApp(app.id, { internal_host: endpoint.host, internal_port: endpoint.port });
+    return true;
   },
 
   deployZip(opts) {

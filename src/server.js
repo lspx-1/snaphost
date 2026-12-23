@@ -14,6 +14,9 @@ import { systemRouter } from './routes/system.js';
 import { dockerService } from './services/docker.js';
 import { authRouter } from './routes/auth.js';
 import { apiRouter } from './routes/api.js';
+import previewsRouter from './routes/previews.js';
+import wallpapersRouter from './routes/wallpapers.js';
+import { previews } from './services/previews.js';
 import { requireAuth } from './middleware/auth.js';
 import { createHttpHandler } from './mcp.js';
 import { escapeHtml } from './utils/html.js';
@@ -82,6 +85,8 @@ app.use(async (req, res, next) => {
 
   // If request is targeted at a specific App subdomain
   if (subdomain) {
+    // Own screenshots: no visit, no password. Always ask, because this also removes the secret header.
+    const internal = previews.isInternal(req);
     const appRecord = appDb.getAppBySubdomain(subdomain);
 
     if (!appRecord) {
@@ -101,12 +106,12 @@ app.use(async (req, res, next) => {
     }
 
     // Password Protection / Basic Auth
-    if (!hasValidAppPassword(req, appRecord)) {
+    if (!internal && !hasValidAppPassword(req, appRecord)) {
       res.setHeader('WWW-Authenticate', 'Basic realm="Geschützte Seite", charset="UTF-8"');
       return res.status(401).send('Passwort erforderlich');
     }
 
-    appDb.touchApp(appRecord.id);
+    if (!internal) appDb.touchApp(appRecord.id);
 
     if (appRecord.type === 'static') {
       return staticService.serve(req, res, appRecord);
@@ -127,14 +132,12 @@ app.use((req, res, next) => {
   next();
 });
 
-// Serve Admin UI static files (with revalidation headers to prevent stale Cloudflare/browser caching)
+// Serve Admin UI static files. Browsers keep them but ask every time (304 via ETag), Cloudflare never stores them.
 app.use(express.static(publicDir, {
   setHeaders: (res, filePath) => {
-    if (filePath.endsWith('.html') || filePath.endsWith('.js') || filePath.endsWith('.css')) {
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Expires', '0');
-    }
+    if (/\.(html|js|css)$/.test(filePath)) res.setHeader('Cache-Control', 'private, no-cache');
+    // Backgrounds carry a version in their address and never change under it
+    else if (/\.(avif|webp)$/.test(filePath) && res.req.query.v) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
   }
 }));
 
@@ -147,6 +150,8 @@ app.use('/api/system', systemRouter);
 
 // Routes for Dashboard and API
 app.use('/auth', authRouter);
+app.use('/api', previewsRouter);
+app.use('/api', wallpapersRouter);
 app.use('/api', apiRouter);
 
 // MCP-Endpunkt (Model Context Protocol) für KI-Clients: Tools rufen die REST-API per Loopback auf
@@ -178,14 +183,7 @@ app.get(['/DEPLOY.md', '/deploy.md', '/AI-DEPLOY.md', '/ai-deploy.md'], (req, re
   content = content.replace(/https:\/\/DEINE_SNAPHOST_DOMAIN/g, serverUrl);
   content = content.replace(/DEINE_SNAPHOST_DOMAIN/g, adminHost);
 
-  try {
-    const keys = appDb.listApiKeys();
-    const sampleKey = keys.length > 0 ? keys[0].key : '$DEPLOY_TOKEN';
-    content = content.replace(/DEIN_API_KEY/g, sampleKey);
-  } catch (_) {
-    content = content.replace(/DEIN_API_KEY/g, '$DEPLOY_TOKEN');
-  }
-
+  // DEIN_API_KEY stays: only hashes of the keys are stored, the settings page fills in a freshly created one
   res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
   res.setHeader('Content-Disposition', 'inline; filename="DEPLOY.md"');
   res.send(content);
@@ -231,9 +229,20 @@ app.get('/', (req, res) => {
 // 404 fallback for admin
 app.use((req, res) => {
   if (req.path.startsWith('/api/')) {
-    return res.status(404).json({ error: 'Endpoint nicht gefunden' });
+    return res.status(404).json({ ok: false, success: false, error: 'Endpoint nicht gefunden' });
   }
   res.sendFile(path.join(publicDir, 'index.html'));
+});
+
+// Errors before a route runs (broken JSON, upload too large): readable for the dashboard and agents
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : err.status || err.statusCode || (err.name === 'MulterError' || err instanceof URIError ? 400 : 500);
+  if (status >= 500) console.error('[Server]', err);
+  const error = status === 413
+    ? `Die Datei ist zu groß (höchstens ${Math.round(config.maxUploadSizeBytes / 1048576)} MB).`
+    : status >= 500 ? 'Unerwarteter Fehler auf dem Server.' : err.type === 'entity.parse.failed' ? 'Die Anfrage enthält kein gültiges JSON.' : err.message;
+  res.status(status).json({ ok: false, success: false, error });
 });
 
 // -------------------------------------------------------------
@@ -242,15 +251,19 @@ app.use((req, res) => {
 const server = http.createServer(app);
 
 server.on('upgrade', (req, socket, head) => {
+  // Without a listener, a visitor who drops the connection would end the whole process
+  socket.on('error', () => socket.destroy());
+
   const subdomain = resolveSubdomain(req.headers.host);
   if (!subdomain) {
     socket.destroy();
     return;
   }
 
+  const internal = previews.isInternal(req);
   const appRecord = appDb.getAppBySubdomain(subdomain);
   if (appRecord && appRecord.type === 'docker' && appRecord.status === 'running') {
-    if (!hasValidAppPassword(req, appRecord)) {
+    if (!internal && !hasValidAppPassword(req, appRecord)) {
       socket.write(
         'HTTP/1.1 401 Unauthorized\r\n' +
         'WWW-Authenticate: Basic realm="Geschützte Seite", charset="UTF-8"\r\n' +
@@ -345,8 +358,14 @@ server.listen(config.port, config.host, () => {
 └─────────────────────────────────────────────────────────────┘
   `);
 
-  // Start TTL janitor
+  // A build cannot survive a restart of SnapHost
+  for (const app of appDb.listApps().filter((a) => a.status === 'building')) {
+    appDb.updateApp(app.id, { status: 'error', status_message: 'SnapHost wurde während des Bauens neu gestartet. Bitte neu bauen.' });
+  }
+
+  // Start TTL janitor and screenshots
   janitor.start();
+  previews.start();
 });
 
 // Graceful shutdown

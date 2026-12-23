@@ -9,6 +9,29 @@ fs.mkdirSync(config.dataDir, { recursive: true });
 fs.mkdirSync(config.appsDir, { recursive: true });
 
 export const db = new DatabaseSync(config.dbPath);
+db.exec('PRAGMA busy_timeout = 5000');
+
+let inTransaction = false;
+
+/**
+ * Run fn as one all-or-nothing transaction. fn must be synchronous (node:sqlite is),
+ * so no other request can run in between. Nested calls join the outer transaction.
+ */
+export function tx(fn) {
+  if (inTransaction) return fn();
+  db.exec('BEGIN IMMEDIATE');
+  inTransaction = true;
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (_) {}
+    throw err;
+  } finally {
+    inTransaction = false;
+  }
+}
 
 // Initialize database schema
 db.exec(`
@@ -53,6 +76,25 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_deployments_app ON deployments(app_id);
+
+  -- name_key = name in lower case (SQLite's NOCASE does not know umlauts)
+  CREATE TABLE IF NOT EXISTS folders (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_key TEXT UNIQUE NOT NULL,
+    position REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  -- Every change of the layout, with the state before it (data) for undo
+  CREATE TABLE IF NOT EXISTS layout_snapshots (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    reason TEXT,
+    data TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'change',
+    undone_at TEXT
+  );
 `);
 
 // Safe column migrations
@@ -67,11 +109,42 @@ const migrations = [
   `ALTER TABLE apps ADD COLUMN last_hit_at TEXT`,
   `ALTER TABLE api_keys ADD COLUMN key_hash TEXT`,
   `ALTER TABLE api_keys ADD COLUMN prefix TEXT`,
-  `CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)`
+  `CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash)`,
+  `ALTER TABLE apps ADD COLUMN folder_id TEXT`,
+  `ALTER TABLE apps ADD COLUMN position REAL`,
+  `ALTER TABLE apps ADD COLUMN dock INTEGER DEFAULT 0`,
+  `ALTER TABLE apps ADD COLUMN icon TEXT`,
+  `ALTER TABLE apps ADD COLUMN deleted_at TEXT`,
+  `ALTER TABLE apps ADD COLUMN original_subdomain TEXT`,
+  `ALTER TABLE apps ADD COLUMN preview_state TEXT`,
+  `ALTER TABLE apps ADD COLUMN preview_at TEXT`,
+  `ALTER TABLE apps ADD COLUMN preview_color TEXT`,
+  `ALTER TABLE apps ADD COLUMN page_title TEXT`,
+  `ALTER TABLE apps ADD COLUMN size_bytes INTEGER`,
+  `ALTER TABLE apps ADD COLUMN expired_at TEXT`,
+  `ALTER TABLE apps ADD COLUMN container_port INTEGER`, // port inside the container; internal_port is where the proxy finds it
+  `CREATE INDEX IF NOT EXISTS idx_apps_deleted ON apps(deleted_at)`,
+  `ALTER TABLE deployments ADD COLUMN type TEXT` // static or docker, for going back to this version
 ];
 for (const m of migrations) {
-  try { db.exec(m); } catch (_) {}
+  try {
+    db.exec(m);
+  } catch (err) {
+    if (!/duplicate column name/i.test(err.message)) console.error('[DB] Migration fehlgeschlagen:', m, err.message);
+  }
 }
+
+// Apps from before the launcher have no place yet: newest first, in front of everything placed already
+tx(() => {
+  const unplaced = db.prepare(`SELECT id FROM apps WHERE position IS NULL ORDER BY created_at DESC, id`).all();
+  if (unplaced.length) {
+    const first = db.prepare(`SELECT MIN(position) AS p FROM apps`).get().p ?? unplaced.length;
+    const place = db.prepare(`UPDATE apps SET position = ? WHERE id = ?`);
+    unplaced.forEach((a, i) => place.run(first - unplaced.length + i, a.id));
+  }
+  // Upload size until the real disk usage has been measured
+  db.exec(`UPDATE apps SET size_bytes = (SELECT size_bytes FROM deployments d WHERE d.app_id = apps.id ORDER BY version DESC LIMIT 1) WHERE size_bytes IS NULL`);
+});
 
 export const hashToken = (token) => {
   if (!token) return '';
@@ -92,12 +165,15 @@ try {
 
 // Prepared statements
 const stmts = {
-  getAppBySubdomain: db.prepare(`SELECT * FROM apps WHERE subdomain = ?`),
+  getAppBySubdomain: db.prepare(`SELECT * FROM apps WHERE subdomain = ? AND deleted_at IS NULL`),
   getAppById: db.prepare(`SELECT * FROM apps WHERE id = ?`),
-  listApps: db.prepare(`SELECT * FROM apps ORDER BY created_at DESC`),
+  getLiveAppById: db.prepare(`SELECT * FROM apps WHERE id = ? AND deleted_at IS NULL`),
+  listApps: db.prepare(`SELECT * FROM apps WHERE deleted_at IS NULL ORDER BY created_at DESC`),
+  listTrash: db.prepare(`SELECT * FROM apps WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id`),
+  countTrash: db.prepare(`SELECT COUNT(*) AS n FROM apps WHERE deleted_at IS NOT NULL`),
   insertApp: db.prepare(`
-    INSERT INTO apps (id, subdomain, type, status, title, container_id, internal_port, internal_host, created_at, expires_at, ttl, meta, version, password, status_message, spa, start_cmd, build_cmd, env_vars, last_hit_at)
-    VALUES (@id, @subdomain, @type, @status, @title, @container_id, @internal_port, @internal_host, @created_at, @expires_at, @ttl, @meta, @version, @password, @status_message, @spa, @start_cmd, @build_cmd, @env_vars, @last_hit_at)
+    INSERT INTO apps (id, subdomain, type, status, title, container_id, internal_port, internal_host, created_at, expires_at, ttl, meta, version, password, status_message, spa, start_cmd, build_cmd, env_vars, last_hit_at, folder_id, position, size_bytes, container_port)
+    VALUES (@id, @subdomain, @type, @status, @title, @container_id, @internal_port, @internal_host, @created_at, @expires_at, @ttl, @meta, @version, @password, @status_message, @spa, @start_cmd, @build_cmd, @env_vars, @last_hit_at, @folder_id, @position, @size_bytes, @container_port)
   `),
   deleteApp: db.prepare(`DELETE FROM apps WHERE id = ?`),
   getExpiredApps: db.prepare(`
@@ -105,6 +181,7 @@ const stmts = {
     WHERE expires_at IS NOT NULL 
       AND expires_at <= ? 
       AND status != 'expired'
+      AND deleted_at IS NULL
   `),
   listApiKeys: db.prepare(`SELECT id, name, prefix, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`),
   getApiKeyByHash: db.prepare(`SELECT * FROM api_keys WHERE key_hash = ? OR key = ?`),
@@ -113,7 +190,7 @@ const stmts = {
   deleteApiKey: db.prepare(`DELETE FROM api_keys WHERE id = ?`),
   getSetting: db.prepare(`SELECT value FROM settings WHERE key = ?`),
   setSetting: db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)`),
-  insertDeployment: db.prepare(`INSERT INTO deployments (id, app_id, version, size_bytes, created_at) VALUES (?, ?, ?, ?, ?)`),
+  insertDeployment: db.prepare(`INSERT INTO deployments (id, app_id, version, size_bytes, created_at, type) VALUES (?, ?, ?, ?, ?, ?)`),
   listDeployments: db.prepare(`SELECT * FROM deployments WHERE app_id = ? ORDER BY version DESC`),
   deleteDeployments: db.prepare(`DELETE FROM deployments WHERE app_id = ?`),
   touchApp: db.prepare(`UPDATE apps SET last_hit_at = ? WHERE id = ?`)
@@ -150,6 +227,7 @@ export const appDb = {
     return stmts.getAppBySubdomain.get(subdomain.toLowerCase()) || null;
   },
 
+  // Also returns apps in the trash (check deleted_at); all other lookups only return live apps
   getAppById(id) {
     return stmts.getAppById.get(id) || null;
   },
@@ -157,11 +235,27 @@ export const appDb = {
   getAppByIdOrSubdomain(identifier) {
     if (!identifier) return null;
     const str = identifier.toString().trim();
-    return stmts.getAppById.get(str) || stmts.getAppBySubdomain.get(str.toLowerCase()) || null;
+    return stmts.getLiveAppById.get(str) || stmts.getAppBySubdomain.get(str.toLowerCase()) || null;
   },
 
   listApps() {
     return stmts.listApps.all();
+  },
+
+  listTrash() {
+    return stmts.listTrash.all();
+  },
+
+  /** By id or former subdomain. Several with the same former name: the one deleted last. */
+  findInTrash(identifier) {
+    if (typeof identifier !== 'string' || !identifier.trim()) return null;
+    const str = identifier.trim();
+    const all = stmts.listTrash.all();
+    return all.find(a => a.id === str) || all.find(a => a.original_subdomain === str.toLowerCase()) || null;
+  },
+
+  countTrash() {
+    return stmts.countTrash.get().n;
   },
 
   createApp(data) {
@@ -185,7 +279,11 @@ export const appDb = {
       start_cmd: data.start_cmd || null,
       build_cmd: data.build_cmd || null,
       env_vars: typeof data.env_vars === 'object' ? JSON.stringify(data.env_vars) : (data.env_vars || null),
-      last_hit_at: data.last_hit_at || null
+      last_hit_at: data.last_hit_at || null,
+      folder_id: data.folder_id || null,
+      position: data.position ?? 0,
+      size_bytes: data.size_bytes ?? null,
+      container_port: data.container_port || null
     });
     return this.getAppById(data.id);
   },
@@ -197,7 +295,9 @@ export const appDb = {
     const allowed = [
       'subdomain', 'status', 'title', 'container_id', 'internal_port', 'internal_host',
       'expires_at', 'ttl', 'meta', 'version', 'password', 'status_message', 'spa',
-      'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type'
+      'start_cmd', 'build_cmd', 'env_vars', 'last_hit_at', 'type',
+      'folder_id', 'position', 'dock', 'icon', 'deleted_at', 'original_subdomain', 'expired_at',
+      'preview_state', 'preview_at', 'preview_color', 'page_title', 'size_bytes', 'container_port'
     ];
     const fields = [];
     const values = [];
@@ -209,7 +309,8 @@ export const appDb = {
         if (key === 'subdomain') val = val.toLowerCase();
         if (key === 'meta' && typeof val === 'object') val = JSON.stringify(val);
         if (key === 'env_vars' && typeof val === 'object') val = JSON.stringify(val);
-        if (key === 'spa') val = val ? 1 : 0;
+        if (key === 'icon' && val && typeof val === 'object') val = JSON.stringify(val);
+        if (key === 'spa' || key === 'dock') val = val ? 1 : 0;
         values.push(val);
       }
     }
@@ -223,10 +324,10 @@ export const appDb = {
     return this.getAppById(id);
   },
 
-  recordDeployment(appId, version, sizeBytes = 0) {
+  recordDeployment(appId, version, sizeBytes = 0, type = null) {
     const id = 'dep_' + crypto.randomBytes(6).toString('hex');
     const createdAt = new Date().toISOString();
-    stmts.insertDeployment.run(id, appId, version, sizeBytes, createdAt);
+    stmts.insertDeployment.run(id, appId, version, sizeBytes, createdAt, type);
     return { id, appId, version, sizeBytes, createdAt };
   },
 
@@ -242,8 +343,10 @@ export const appDb = {
   },
 
   deleteApp(id) {
-    stmts.deleteDeployments.run(id);
-    return stmts.deleteApp.run(id);
+    return tx(() => {
+      stmts.deleteDeployments.run(id);
+      return stmts.deleteApp.run(id);
+    });
   },
 
   getExpiredApps() {
