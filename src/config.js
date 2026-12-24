@@ -62,5 +62,5 @@ export const config = {
   backupKeepFreeBytes: megabytes(process.env.BACKUP_KEEP_FREE_MB, 2048), // so viel bleibt auf der Platte frei
 
   // Limits
-  maxUploadSizeBytes: parseInt(process.env.MAX_UPLOAD_SIZE_MB || '250', 10) * 1024 * 1024 // 250 MB
+  maxUploadSizeMb: parseInt(process.env.MAX_UPLOAD_SIZE_MB, 10) || 1024 // Startwert, änderbar in den Einstellungen (services/uploadgrenze.js)
 };

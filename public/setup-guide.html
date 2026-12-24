@@ -789,7 +789,7 @@ apt install -y nodejs</code></pre>
         </div>
 
         <h3 style="font-size:0.95rem;margin:1.2rem 0 0.5rem;color:#fff;">3. Advanced-Tab: Upload-Limits erhöhen</h3>
-        <p style="font-size:0.85rem;color:#cbd5e1;">Füge diesen Code im <strong>Advanced</strong>-Tab ein, damit große ZIP-Uploads bis 250 MB nicht von Nginx blockiert werden:</p>
+        <p style="font-size:0.85rem;color:#cbd5e1;">Füge diesen Code im <strong>Advanced</strong>-Tab ein, damit Nginx große Uploads nicht blockiert (über 64 MB schickt SnapHost sie ohnehin in Stücken):</p>
 
         <div class="code-box">
           <div class="code-box-header">
@@ -898,7 +898,7 @@ ADMIN_PASSWORD=SicheresAdminPasswort2026!
 JWT_SECRET=super-geheimer-zufallsschluessel-fuer-snaphost-2026-prod
 DATA_DIR=./data
 DEFAULT_TTL=24h
-MAX_UPLOAD_SIZE_MB=250</code></pre>
+MAX_UPLOAD_SIZE_MB=1024</code></pre>
         </div>
 
         <h3 style="font-size:0.95rem;margin:1.4rem 0 0.5rem;color:#fff;">Systemd-Dienst aktivieren (Dauerhafter Hintergrundbetrieb)</h3>
@@ -1009,7 +1009,7 @@ ADMIN_PASSWORD=${pwd}
 JWT_SECRET=super-geheimer-zufallsschluessel-fuer-snaphost-prod
 DATA_DIR=./data
 DEFAULT_TTL=24h
-MAX_UPLOAD_SIZE_MB=250</code>`;
+MAX_UPLOAD_SIZE_MB=1024</code>`;
       }
     }
 

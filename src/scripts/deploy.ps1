@@ -50,6 +50,12 @@ if ($isHtml) {
     }
 }
 
+if ((Get-Item $uploadFile).Length -gt 99000000) {
+    if (-not $isHtml) { Remove-Item $uploadFile -Force }
+    Write-Error "Das Archiv ist über 99 MB groß. Dafür bitte das CLI nehmen, es schickt große Dateien in Stücken: npx -y github:lspx-1/snaphost deploy"
+    exit 1
+}
+
 Write-Host "Lade zu $Server hoch..." -ForegroundColor Cyan
 
 $form = @{

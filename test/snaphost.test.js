@@ -486,7 +486,8 @@ describe('MCP über HTTP', () => {
     // Läuft auch in der CLI: nur Node-Builtins, sonst nur die eigenen Werkzeugdateien
     const importe = (datei) => [...fs.readFileSync(new URL(`../src/${datei}`, import.meta.url), 'utf8').matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]);
     const dateien = fs.readdirSync(new URL('../src/mcp-tools/', import.meta.url));
-    assert.deepEqual(importe('mcp.js').sort(), [...dateien.map((d) => `./mcp-tools/${d}`), 'path', 'readline'].sort());
+    assert.deepEqual(importe('mcp.js').sort(), [...dateien.map((d) => `./mcp-tools/${d}`), './utils/stuecke.js', 'path', 'readline'].sort());
+    assert.deepEqual(importe('utils/stuecke.js'), []);
     for (const d of dateien) for (const i of importe(`mcp-tools/${d}`)) assert.ok(isBuiltin(i), `${d}: ${i}`);
   });
 

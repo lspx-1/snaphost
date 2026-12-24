@@ -12,6 +12,7 @@
 
 import path from 'path';
 import readline from 'readline';
+import { inStuecken } from './utils/stuecke.js';
 import bauen from './mcp-tools/bauen.js';
 import sehen from './mcp-tools/sehen.js';
 import start, { sortierInfo } from './mcp-tools/start.js';
@@ -51,6 +52,16 @@ BETRIEB
 export function createApiClient(baseUrl, headers = {}) {
   const base = baseUrl.replace(/\/+$/, '');
 
+  // Große Dateien vorab in Stücken, sonst lehnt Cloudflare sie ab
+  const schicke = async (method, apiPath, { json, body }) => {
+    const res = await fetch(`${base}/api${apiPath}`, {
+      method,
+      headers: { Accept: 'application/json', 'Content-Type': json ? 'application/json' : 'application/octet-stream', ...headers },
+      body: json ? JSON.stringify(json) : body
+    });
+    return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
+  };
+
   return async function api(method, apiPath, { json, form, query, raw } = {}) {
     const url = new URL(`${base}/api${apiPath}`);
     for (const [k, v] of Object.entries(query || {})) {
@@ -61,6 +72,7 @@ export function createApiClient(baseUrl, headers = {}) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(json);
     } else if (form) {
+      await inStuecken(form, schicke);
       init.body = form;
     }
 

@@ -35,6 +35,11 @@ else
     (cd "$PATH_ARG" && zip -q -r "$UPLOAD_FILE" . -x "node_modules/*" ".git/*" ".env" ".env.*" "*/.env" "*/.env.*")
 fi
 
+if [ "$(wc -c < "$UPLOAD_FILE")" -gt 99000000 ]; then
+    echo "Das Archiv ist über 99 MB groß. Dafür bitte das CLI nehmen, es schickt große Dateien in Stücken: npx -y github:lspx-1/snaphost deploy"
+    exit 1
+fi
+
 echo "Lade zu $SERVER hoch..."
 RESPONSE=$(curl -sS -X POST "$SERVER/api/deploy" \
   -H "Authorization: Bearer $TOKEN" \

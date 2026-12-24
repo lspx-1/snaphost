@@ -26,11 +26,42 @@ export const zeichen = n => MEHR[n] ? `<svg class="s" viewBox="0 0 24 24" aria-h
 export const ruf = (pfad, method = 'GET', daten) => api(pfad, { method, daten });
 const abgemeldet = () => ruf('/api/info').catch(() => {}); // läuft auf 401 und stößt damit die Anmeldung an
 
-/* Hochladen mit Fortschritt (fetch kann das nicht). Liefert {fertig, abbruch}. */
+/* Hochladen mit Fortschritt (fetch kann das nicht). Liefert {fertig, abbruch}.
+   Große Dateien gehen vorab in Stücken hoch, weil Cloudflare Anfragen über 100 MB ablehnt. */
+const AM_STUECK = 64 * 1024 * 1024;
 export function sende(pfad, form, fortschritt) {
+  const datei = form.get('file');
+  if (!(datei instanceof Blob) || datei.size <= AM_STUECK) return schicke('POST', pfad, form, fortschritt);
+  let jetzt = null, gestoppt = false, id = '';
+  const abgebrochen = () => Object.assign(new Error('Abgebrochen'), { abgebrochen: true });
+  const fertig = (async () => {
+    const start = await ruf('/api/uploads', 'POST', { name: datei.name, size: datei.size });
+    id = start.id;
+    let fehler = 0;
+    for (let ab = 0; ab < datei.size;) {
+      if (gestoppt) throw abgebrochen();
+      const stueck = datei.slice(ab, ab + start.chunkBytes);
+      try {
+        jetzt = schicke('PUT', `/api/uploads/${id}?offset=${ab}`, stueck, x => fortschritt(Math.min(.999, (ab + x * stueck.size) / datei.size)));
+        ab = (await jetzt.fertig).received; fehler = 0;
+      } catch (e) {
+        if (e.abgebrochen || (e.status >= 400 && e.status < 500 && ![408, 409, 429].includes(e.status)) || ++fehler >= 5) throw e;
+        await new Promise(r => setTimeout(r, 500 * 2 ** fehler));
+        try { ab = (await ruf(`/api/uploads/${id}`)).received; } catch { /* gleich noch einmal */ }
+      }
+    }
+    if (gestoppt) throw abgebrochen();
+    form.delete('file'); form.append('upload', id); fortschritt(1);
+    jetzt = schicke('POST', pfad, form, () => {});
+    return jetzt.fertig;
+  })();
+  fertig.catch(() => { if (id) ruf(`/api/uploads/${id}`, 'DELETE').catch(() => {}); });
+  return { fertig, abbruch: () => { gestoppt = true; jetzt?.abbruch(); } };
+}
+function schicke(method, pfad, inhalt, fortschritt) {
   const x = new XMLHttpRequest();
   const fertig = new Promise((ja, nein) => {
-    x.open('POST', pfad); x.responseType = 'json'; x.setRequestHeader('Accept', 'application/json');
+    x.open(method, pfad); x.responseType = 'json'; x.setRequestHeader('Accept', 'application/json');
     x.upload.onprogress = e => e.lengthComputable && fortschritt(e.loaded / e.total);
     x.upload.onload = () => fortschritt(1);
     x.onload = () => {
@@ -42,7 +73,7 @@ export function sende(pfad, form, fortschritt) {
     x.onerror = () => nein(new Error('Keine Verbindung zum Server.'));
     x.onabort = () => nein(Object.assign(new Error('Abgebrochen'), { abgebrochen: true }));
   });
-  x.send(form);
+  x.send(inhalt);
   return { fertig, abbruch: () => x.abort() };
 }
 

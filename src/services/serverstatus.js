@@ -5,6 +5,7 @@ import { appDb } from '../db.js';
 import { gesundheit } from './gesundheit.js';
 import { alleSicherungen, freierPlatz } from './sicherung.js';
 import { getVersion } from './updater.js';
+import { uploadGrenze } from './uploadgrenze.js';
 import { liveStatuses } from './view.js';
 
 const BALD_TAGE = 7;
@@ -45,6 +46,7 @@ export async function serverStatus() {
   return {
     disk: { totalBytes: platz.gesamt, freeBytes: platz.frei },
     memory,
+    upload: { maxBytes: uploadGrenze() },
     docker: { ok: docker.ok, message: docker.grund || undefined },
     apps: { total: apps.length, ...states, trash: appDb.countTrash() },
     broken,

@@ -93,6 +93,7 @@ WEB2/
 │   │   ├── sehen.js      # Eine App jetzt ansehen (look_at_app)
 │   │   ├── start.js      # Sortierregeln, Aussehen der Startseite, mehrere Apps auf einmal
 │   │   ├── betrieb.js    # Besucherzahlen, Zustand, Datensicherungen
+│   │   ├── hochladen.js  # Dateien empfangen, auch in Stücken; größte Datei einstellen
 │   │   └── auth.js       # Admin Authentifizierung & Session Cookies
 │   │
 │   ├── services/
@@ -112,6 +113,7 @@ WEB2/
 │   │   ├── trash.js      # Papierkorb: hinein, zurück, endgültig löschen
 │   │   ├── cleanup.js    # Vorschläge, welche Apps überflüssig sind (löscht nie selbst)
 │   │   ├── storage.js    # App-Ordner, Speicherverbrauch, gespeicherte Daten
+│   │   ├── stuecke.js, uploadgrenze.js # Große Uploads zusammensetzen, erlaubte Größe
 │   │   ├── view.js       # Datenbankzeile → App-Objekt für API und Oberfläche, Live-Status aller Container
 │   │   ├── previews.js   # Vorschaubilder: Warteschlange, Ablage (mit chrome.js und aufnahme.js). Zweiter Versuch allein, länger, halbe Auflösung
 │   │   ├── blick.js      # look_at_app: eine App jetzt ansehen, mit festen Schritten, Konsole und Anfragen
@@ -129,6 +131,7 @@ WEB2/
 │   │   ├── image.js      # Bildart und Maße aus dem Dateiinhalt (PNG, JPEG, WebP, AVIF)
 │   │   ├── plaetze.js    # Wie viele Browser gleichzeitig laufen, mit Vorrang und „allein“
 │   │   ├── warten.js     # Antwort „wird noch gebaut“, bevor Cloudflare abbricht
+│   │   ├── stuecke.js, entpacken.js # Senden in Stücken (CLI, MCP), große ZIPs im eigenen Thread
 │   │   └── lock.js       # Langsame Arbeiten an einer App streng nacheinander
 │   │
 │   └── scripts/

@@ -254,15 +254,13 @@ async function cmdDeploy(args, flags) {
   if (flags.folder) formData.append('folder', flags.folder);
 
   try {
-    const res = await fetch(`${server}/api/deploy`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: formData
-    });
-
-    const data = await res.json();
-    if (!data.success && !data.ok) {
-      console.error(`\n❌ Deployment fehlgeschlagen: ${data.error || 'Unbekannter Serverfehler'}`);
+    const { createApiClient } = await import('../src/mcp.js');
+    let data;
+    try {
+      data = await createApiClient(server, { Authorization: `Bearer ${token}` })('POST', '/deploy', { form: formData });
+    } catch (err) {
+      if (err.cause) throw err; // Netzwerk
+      console.error(`\n❌ Deployment fehlgeschlagen: ${err.message}`);
       process.exit(1);
     }
 

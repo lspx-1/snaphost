@@ -42,7 +42,7 @@ export default (h) => [
     async handler(_args, { api }) {
       const r = await api('GET', '/server/status');
       return {
-        disk: frei(r.disk), memory: frei(r.memory), docker: r.docker.ok ? 'läuft' : r.docker.message,
+        disk: frei(r.disk), memory: frei(r.memory), maxUpload: r.upload && groesse(r.upload.maxBytes), docker: r.docker.ok ? 'läuft' : r.docker.message,
         apps: r.apps,
         broken: r.broken.length ? r.broken.map(({ subdomain, title, reason, since }) => ({ app: subdomain, title, reason, since })) : 'keine',
         stopped: r.stopped?.length ? r.stopped.slice(0, 50).map((a) => a.subdomain) : undefined,

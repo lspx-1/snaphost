@@ -85,6 +85,11 @@ curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/deploy" \
   -F "slug=mein-spiel"
 ```
 
+**Dateien über 95 MB:** Cloudflare lehnt Anfragen über 100 MB ab. CLI, MCP-Server und Oberfläche schicken große Dateien deshalb von selbst in Stücken. Per REST geht es so:
+1. `POST /api/uploads` mit `{"name": "bundle.zip", "size": 734003200}`. Antwort: `id` und `chunkBytes`.
+2. Je Stück `PUT /api/uploads/{id}?offset=0` mit den rohen Bytes (`Content-Type: application/octet-stream`), höchstens `chunkBytes` groß. Der nächste `offset` ist das `received` der Antwort. Nach einem Abbruch nennt `GET /api/uploads/{id}` den Stand.
+3. `POST /api/deploy` mit dem Feld `upload={id}` statt `file`.
+
 **C. Direkter HTML-Quelltext als Text:**
 ```bash
 curl -sS -X POST "https://DEINE_SNAPHOST_DOMAIN/api/deploy" \
@@ -196,6 +201,8 @@ Als `{id}` kann sowohl die Subdomain (Slug) als auch die interne ID übergeben w
 | :--- | :--- | :--- |
 | `POST` | `/api/deploy` | Neues Projekt bereitstellen oder bestehendes in-place aktualisieren |
 | `POST` | `/api/apps/{id}/deploy` | Neue Version gezielt für eine bestehende App hochladen |
+| `POST` `GET` `PUT` `DELETE` | `/api/uploads` und `/api/uploads/{id}` | Große Dateien in Stücken hochladen (siehe oben) |
+| `PATCH` | `/api/server/limits` | Größte Datei beim Hochladen ändern, 10 bis 2000 MB: `{"uploadMb": 1024}` |
 | `GET` | `/api/apps` | Liste aller aktiven Anwendungen und deren Live-Status |
 | `GET` | `/api/home` | Alles für die Startseite in einer Antwort: Apps, Ordner, Papierkorb-Zahl, Info (mit ETag) |
 | `GET` | `/api/apps/{id}` | Detailinformationen, Metadaten und Status einer App |

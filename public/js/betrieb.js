@@ -1,5 +1,5 @@
 // Betrieb: Aufrufe im Projektfenster, Sicherungen im Reiter Daten, Server in den Einstellungen.
-import { q, esc, zeichen, ruf, kurz, her, datum, zeitpunkt, groesse, melde, frage, mit } from './werkzeug.js';
+import { q, esc, zeichen, ruf, kurz, her, datum, zeitpunkt, groesse, melde, frage, mit, wahl } from './werkzeug.js';
 import { mehrzahl } from './teile.js';
 import { info } from './zugang.js';
 import { app as finde, lade as ladeAlles } from './zustand.js';
@@ -62,9 +62,11 @@ export function sicherungenTeil({ hole, neu, lade }) {
 }
 
 /* ---------- Server ---------- */
+const GRENZEN = [[250, '250 MB'], [500, '500 MB'], [1024, '1 GB'], [2000, '2 GB']];
 export function serverBlatt(b) {
   b.innerHTML = '<h3>Server</h3><p class="hin">Wird geladen</p>';
   const balken = (name, { freeBytes: f, totalBytes: g }) => { const voll = g ? (g - f) / g : 0; return `<div class="sv-b ${voll > .9 ? 'eng' : ''}"><div><b>${name}</b><span>${groesse(f)} frei von ${groesse(g)}</span></div><i role="meter" aria-label="${name} belegt" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(voll * 100)}"><u style="width:${Math.max(1, voll * 100).toFixed(1)}%"></u></i></div>`; };
+  const grenze = mb => wahl('sv-grenze', GRENZEN.some(([w]) => w === mb) ? GRENZEN : [[mb, `${mb} MB`], ...GRENZEN], mb, 'Größte Datei beim Hochladen');
   const lade = async () => {
     let s, i; try { [s, i] = await Promise.all([ruf('/api/server/status'), info().catch(() => ({}))]); } catch (e) { if (b.isConnected && !b.querySelector('.sv-b')) b.innerHTML = `<h3>Server</h3><p class="hin">${esc(e.message)}</p>`; return; }
     if (!b.isConnected) return;
@@ -72,6 +74,7 @@ export function serverBlatt(b) {
       ['Adressen', '*.' + (i.rootDomain || '')], ['Version', String(s.version.sha || 'unbekannt').slice(0, 7)], ['Gestartet', her(s.version.startedAt)]];
     b.innerHTML = `<h3>Server</h3>${balken('Speicherplatz', s.disk)}${balken('Arbeitsspeicher', s.memory)}
       <dl class="p-dat es-dat">${fakten.map(([x, y]) => `<div><dt>${x}</dt><dd>${esc(y)}</dd></div>`).join('')}</dl>
+      <h3>Größte Datei beim Hochladen</h3>${grenze(Math.round(s.upload.maxBytes / 1048576))}<p class="hin">Gilt für ZIP-Dateien, Ordner und Uploads durch deine KI.</p>
       <h3>Kaputte Apps</h3>${s.broken.length ? `<div>${s.broken.map(a => `<div class="zeile"><div><strong>${esc(kurz(a))}</strong><small>${esc(a.kind === 'build' ? 'Startet nicht: ' + a.reason.split('\n')[0].slice(0, 140) : a.reason)} ${esc(bemerkt(a.since))}</small></div>
         ${a.kind === 'build' ? '' : `<button class="kn klein" data-neustart="${esc(a.id)}">Neu starten</button>`}<button class="kn klein" data-zeig="${esc(a.id)}">Ansehen</button></div>`).join('')}</div>`
         : `<p class="hin">${s.checkedAt || !s.apps.total ? 'Alle Apps laufen.' : s.docker.ok ? 'Bisher ist nichts aufgefallen, die erste Prüfung läuft gerade.' : 'Ohne Docker lassen sich Server-Apps nicht prüfen.'}</p>`}`;
@@ -80,6 +83,10 @@ export function serverBlatt(b) {
     const n = e.target.closest('[data-neustart]'), z = e.target.closest('[data-zeig]');
     if (n) mit(n, 'Startet neu', async () => { try { await ruf(`/api/apps/${n.dataset.neustart}/restart`, 'POST'); melde('Läuft wieder'); } finally { ladeAlles().catch(() => {}); await lade(); } });
     const a = z && finde(z.dataset.zeig); if (a) dispatchEvent(new CustomEvent('snap:projekt', { detail: a }));
+  });
+  b.addEventListener('change', async e => {
+    if (e.target.name !== 'sv-grenze') return;
+    try { await ruf('/api/server/limits', 'PATCH', { uploadMb: +e.target.value }); melde('Gespeichert'); } catch (x) { melde(x.message); lade(); }
   });
   lade();
 }

@@ -1,10 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import AdmZip from 'adm-zip';
 import { config } from '../config.js';
 import { appDb, tx } from '../db.js';
 import { HttpError } from '../utils/errors.js';
+import { entpacke } from '../utils/entpacken.js';
 import { withAppLock } from '../utils/lock.js';
 import { generateSlug, sanitizeSubdomain, extractBaseSlug, resolveUniqueSlug } from '../utils/slug.js';
 import { dockerService, isAutomaticDockerfile } from './docker.js';
@@ -256,10 +256,6 @@ export const deployerService = {
         fs.rmSync(appDir, { recursive: true, force: true });
         throw err;
       }
-      if (appDb.getAppBySubdomain(finalSubdomain)) { // taken while the files were being written
-        fs.rmSync(appDir, { recursive: true, force: true });
-        throw new HttpError(409, `Die Adresse '${finalSubdomain}' ist gerade vergeben worden. Nimm eine andere.`);
-      }
     } else if (rawHtml && typeof rawHtml === 'string') {
       fs.writeFileSync(path.join(contentDir, 'index.html'), rawHtml, 'utf-8');
       isHtmlDirect = true;
@@ -268,8 +264,7 @@ export const deployerService = {
       isHtmlDirect = true;
     } else if (filePath) {
       try {
-        const zip = new AdmZip(filePath);
-        zip.extractAllTo(contentDir, true);
+        await entpacke(filePath, contentDir);
       } catch (err) {
         fs.rmSync(appDir, { recursive: true, force: true });
         throw new Error(`Fehler beim Entpacken der ZIP-Datei: ${err.message}`);
@@ -277,6 +272,10 @@ export const deployerService = {
     } else {
       fs.rmSync(appDir, { recursive: true, force: true });
       throw new Error('Keine Datei oder HTML-Inhalt zum Bereitstellen übergeben.');
+    }
+    if (appDb.getAppBySubdomain(finalSubdomain)) { // taken while the files were being written
+      fs.rmSync(appDir, { recursive: true, force: true });
+      throw new HttpError(409, `Die Adresse '${finalSubdomain}' ist gerade vergeben worden. Nimm eine andere.`);
     }
 
     const manifest = settings || this.readManifest(contentDir, appId);
@@ -470,7 +469,7 @@ export const deployerService = {
         fs.copyFileSync(filePath, path.join(uploadDir, 'index.html'));
         isHtmlDirect = true;
       } else if (filePath) {
-        new AdmZip(filePath).extractAllTo(uploadDir, true);
+        await entpacke(filePath, uploadDir);
       } else {
         throw new Error('Keine Datei übergeben.');
       }

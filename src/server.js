@@ -20,6 +20,8 @@ import bauenRouter from './routes/bauen.js';
 import sehenRouter from './routes/sehen.js';
 import startRouter from './routes/start.js';
 import betriebRouter from './routes/betrieb.js';
+import hochladenRouter from './routes/hochladen.js';
+import { zuGross } from './services/uploadgrenze.js';
 import { previews } from './services/previews.js';
 import { besuche } from './services/besuche.js';
 import { gesundheit } from './services/gesundheit.js';
@@ -158,8 +160,9 @@ app.use(express.static(publicDir, {
 }));
 
 // Body parsers for SnapHost Dashboard & Management API (placed AFTER subdomain proxy)
-app.use(express.json({ limit: `${config.maxUploadSizeBytes || 250 * 1024 * 1024}b` }));
-app.use(express.urlencoded({ extended: true, limit: `${config.maxUploadSizeBytes || 250 * 1024 * 1024}b` }));
+// Held in memory and read before the login check, so this does not grow with the upload limit
+app.use(express.json({ limit: '250mb' }));
+app.use(express.urlencoded({ extended: true, limit: '250mb' }));
 
 // Auto-Deploy & laufende Version (aufgerufen von .github/workflows/deploy.yml)
 app.use('/api/system', systemRouter);
@@ -172,6 +175,7 @@ app.use('/api', bauenRouter);
 app.use('/api', sehenRouter);
 app.use('/api', startRouter);
 app.use('/api', betriebRouter);
+app.use('/api', hochladenRouter);
 app.use('/api', apiRouter);
 
 // MCP-Endpunkt (Model Context Protocol) für KI-Clients: Tools rufen die REST-API per Loopback auf
@@ -259,8 +263,8 @@ app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : err.status || err.statusCode || (err.name === 'MulterError' || err instanceof URIError ? 400 : 500);
   if (status >= 500) console.error('[Server]', err);
-  const error = status === 413
-    ? `Die Datei ist zu groß (höchstens ${Math.round(config.maxUploadSizeBytes / 1048576)} MB).`
+  const error = err.code === 'LIMIT_FILE_SIZE' ? zuGross()
+    : status === 413 ? 'Die Anfrage ist zu groß (höchstens 250 MB).'
     : status >= 500 ? 'Unerwarteter Fehler auf dem Server.' : err.type === 'entity.parse.failed' ? 'Die Anfrage enthält kein gültiges JSON.' : err.message;
   res.status(status).json({ ok: false, success: false, error });
 });

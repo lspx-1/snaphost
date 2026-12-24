@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import express from 'express';
-import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
@@ -17,6 +16,7 @@ import { leere } from '../services/datentausch.js';
 import { liveStatuses, presentApp, presentTrashed, PASSWORD_MASK } from '../services/view.js';
 import { HttpError } from '../utils/errors.js';
 import { requireAuth } from '../middleware/auth.js';
+import { empfange } from './hochladen.js';
 import { sanitizeSubdomain } from '../utils/slug.js';
 import { withAppLock } from '../utils/lock.js';
 import { orStillBuilding, orStillWorking, wantsEarly } from '../utils/warten.js';
@@ -25,16 +25,6 @@ import AdmZip from 'adm-zip';
 import { DatabaseSync } from 'node:sqlite';
 
 export const apiRouter = express.Router();
-
-// Ensure temp upload dir exists
-const tempUploadDir = path.join(config.dataDir, 'temp');
-fs.mkdirSync(tempUploadDir, { recursive: true });
-
-// Configure Multer for ZIP file uploads
-const upload = multer({
-  dest: tempUploadDir,
-  limits: { fileSize: config.maxUploadSizeBytes }
-});
 
 // API keys belong to agents and scripts: they never get a password in clear text
 const viewOptions = (req) => ({ folderNames: library.folderNames(), forApiKey: req.authType === 'api_key' });
@@ -76,7 +66,7 @@ const cleanSource = (value) => (['string', 'number'].includes(typeof value) ? St
 // 1. Deploy App (ZIP file upload)
 // Accessible by Admin OR API Key (AI Assistant)
 // -------------------------------------------------------------
-apiRouter.post('/deploy', requireAuth, upload.single('file'), async (req, res) => {
+apiRouter.post('/deploy', requireAuth, empfange, async (req, res) => {
   const hasFile = !!req.file;
   const rawHtml = req.body.html;
 
@@ -284,7 +274,7 @@ apiRouter.get(['/apps/:identifier/deployments', '/sites/:identifier/deployments'
 // -------------------------------------------------------------
 // 5. In-Place Redeploy / Update Code
 // -------------------------------------------------------------
-apiRouter.post(['/apps/:identifier/deploy', '/sites/:identifier/deploy'], requireAuth, upload.single('file'), async (req, res) => {
+apiRouter.post(['/apps/:identifier/deploy', '/sites/:identifier/deploy'], requireAuth, empfange, async (req, res) => {
   const app = appDb.getAppByIdOrSubdomain(req.params.identifier);
   if (!app) return res.status(404).json({ ok: false, success: false, error: 'App/Site nicht gefunden' });
 
